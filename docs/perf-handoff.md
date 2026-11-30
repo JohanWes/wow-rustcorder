@@ -1,227 +1,175 @@
-# Performance handoff: next candidates
+# Performance notes
 
-This lists the riskier performance changes worth exploring after v1.0.14. They
-are ranked by expected payoff. Each one names what to measure first, because
-two of them depend on numbers nobody has collected yet. All measurements were
-taken on 2026-10-09 against the published v1.0.14 Flatpak on the
-9800X3D / RX 9070 machine.
+What has been measured, what shipped because of it, what is still open and
+what was tried and dropped, so nobody repeats an experiment. Last updated
+2026-11-30 (after v1.0.20) on the 9800X3D / RX 9070 machine, Mesa 26.2, with
+3440x1440 60 fps AV1 recordings at 20 Mbps.
 
-Keep AGENTS.md's KISS/YAGNI rule in mind: if the first measurement shows the
-win is small, stop there.
+Keep AGENTS.md's rule in mind: if the first measurement shows a small win,
+stop there.
 
-## Baseline (v1.0.14)
+## Where it stands
 
-| State | RSS | Split | Threads |
+Linux, window on a 1920x1080 headless sway output, warm shader cache:
+
+| State | RSS | VRAM | CPU (one core) |
 |---|---|---|---|
-| Tray only (started minimized) | 59 MB | 15 anon / 44 file-backed | 13 |
-| Window open, empty library | 101 MB | 25 anon / 76 file-backed | 24 |
-| Window + `GSK_RENDERER=cairo` | 91 MB | 21 anon / 49 file / 21 shmem | 13 |
-| Window + `GSK_RENDERER=ngl` | 195 MB | n/a | 26 |
+| Tray only (started minimized) | 60-70 MB | none | 0% |
+| Window open, nothing loaded | 120-150 MB | 70 MiB | 0% |
+| Playing a recording | 225-250 MB | 390-470 MiB | 4-6% |
+| Closed to the tray after playing | 220-230 MB | as while playing | 0% |
 
-The Flatpak already sets `MALLOC_ARENA_MAX=2` in finish-args, so allocator
-arena tuning is done.
+The higher idle figure is a host build, the lower one the Flatpak.
 
-The following are measured with harnesses linked against `native/` as a path
-dependency:
+Elsewhere:
 
 - Parser plus `ActivityEngine` on 600 MB of a real retail log (86 minutes of
-  play, 1.6 M retained events): 1.6 s of CPU in total. That is **0.03% of one
-  core** during play.
-- `storage::load_meter` on a 14 to 17 MB sidecar: 25 to 30 ms, a peak of
-  +28 to +32 MB, and **+15 MB retained** while the recording is selected.
-- `SpellDb::parse`, which runs on the first meter view: 14 ms, an +8 MB index,
-  plus about 13 MB of the mmapped JSON paged in.
-- Sidecar sizes in the 38-recording library: median 4 KB, p90 14 MB, max 71 MB
-  (one legacy pretty-printed file), 198 MB in total. Nearly all of it is
-  `meter`.
-- Copying a 4.2 GB recording inside the library takes 0.8 to 1.1 s through the
-  host path. Through the document-portal FUSE path
-  (`/run/user/1000/doc/...`, which is what the app uses) it takes 2.1 to 2.2 s,
-  and `xdg-document-portal` spends 1.7 s of CPU.
+  play): 1.6 s of CPU in total, 0.03% of a core during play.
+- `storage::load_meter` on a 14 to 17 MB sidecar: 25 to 30 ms off the GTK
+  thread, +15 MB retained while the recording is selected.
+- `SpellDb::parse` on the first meter view: 14 ms, +8 MB index, plus about
+  13 MB of the spell bundle paged in.
+- Loading nine recordings in a row: anonymous memory settles at 100-105 MB.
+  There is no leak per load.
 
-Not measured yet: gpu-screen-recorder's RSS while WoW is running. That figure
-needs the game open, and it is the first thing to collect for item 1.
+## Shipped
 
-## 1. Right-size the replay buffer (likely the largest memory win)
+- **Replay buffer sized from the lead-in**: the buffer holds the lead-in plus
+  10 s instead of 120-180 s, and only the part the pre-roll needs is saved.
+- **Finalize without the FFmpeg trim**: the measured replay is concatenated in
+  front of the regular recording.
+- **Spell names borrowed from the resource bundle** instead of copied.
+- **A recording loads only when picked**, so opening the window costs no
+  decoder.
+- **Log folders polled once a second** while WoW is not running.
+- **OpenGL renderer on Linux** (after v1.0.20). Clapper hands GTK its frames
+  as OpenGL textures. GTK's default Vulkan renderer cannot draw those: it
+  downloads every frame and uploads it again on the main thread. Playing
+  cost 22-55% of a core with Vulkan and costs 4-6% with OpenGL. OpenGL adds
+  20-35 MB to an idle window and nothing while playing, because Clapper
+  creates an OpenGL context either way. `GSK_RENDERER=vulkan` brings the old
+  renderer back. If OpenGL is unavailable GTK falls back by itself.
+  An earlier version of this file rejected OpenGL for doubling memory
+  (195 MB); that was a first run with an empty shader cache, see next item.
+- **Heap trimmed after the window is shown or hidden** (after v1.0.20). The
+  first start after a driver or runtime update compiles every shader, and
+  glibc kept about 60 MB of the freed memory for the rest of the session:
+  214 MB idle without the trim, 156 MB with it; 291 MB against 229 MB in the
+  tray after playing. With a warm cache it changes nothing.
 
-**What:** gsr holds the replay buffer in RAM by default
-(`replay_storage: Ram`). Its size is bitrate × `replay_buffer_seconds`. That
-is roughly 300 MB in your config (20 Mbps × 120 s) and roughly 450 MB with the
-defaults (20 Mbps × 180 s), plus audio. It is held in a separate process for
-as long as WoW runs.
+## Open
 
-**Why it is oversized:** the app only uses `late_by_ms + extra_lead_in_seconds`
-of it (`coordinator.rs`, near line 881). `extra_lead_in_seconds` is capped at
-30 s, and `late_by_ms` is the delay before the combat log reveals the
-activity. Unless `late_by` is regularly over a minute, most of the buffer is
-never read.
+### 1. The player keeps its decoder and video memory after unloading
 
-**Steps:**
-1. Measure gsr's RSS with WoW running at 120 s and at 180 s, to confirm the
-   arithmetic.
-2. Add a `tracing::info!` with `late_by_ms` and `requested_replay_ms` where
-   the pre-roll is computed. There is no capture-start log line today. Play
-   normally for a week, covering M+, raid, arena and shuffle, then read
-   `app.log`.
-3. Set the default and the validation range in `config.rs` from the observed
-   maximum plus margin (likely about 60 s). Existing configs keep their
-   value, so decide whether to migrate values above the new default or leave
-   them.
+Unloading a recording stops Clapper's pipeline but keeps it; closing to the
+tray with one loaded only pauses it. Video memory usually stays at the playing level
+(390-415 MiB; once it fell to 220 MiB after a few redraws) and RSS stays
+70-100 MB above an idle window. That is held while the game runs, which is
+when it matters.
 
-**Risk:** pre-roll is clamped to capacity, so a late detection would silently
-get less lead-in. Pay particular attention to the `deferred_begin` path,
-where the previous capture is still finalizing, because that is where
-`late_by` grows.
+Tried: dropping the whole backend on unload (unparent the `ClapperGtk.Video`,
+disconnect every player signal on the GTK thread, drop the objects).
 
-**Alternative:** default to `replay_storage: Disk`. That costs about 2.5 MB/s
-of continuous writes and keeps RAM flat. Combined with item 3, those writes
-would also go through FUSE.
+- Without the explicit disconnects it crashed: GStreamer drops the last
+  player reference on a streaming thread and the closures hold GTK-thread
+  state ("Value dropped on a different thread").
+- With them there is no crash, but the player is not finalized: threads stay
+  at 55-57 and video memory at about 410 MiB until the next recording is
+  loaded, when the old one finally goes (two DRM clients become one).
 
-## 2. Tray mode without GTK: split into a daemon and a UI process
+So something still holds the old Video or Player after release. Next step:
+weak-ref notifies on both objects to see whether and on which thread they are
+finalized, then look at Clapper's sink/paintable pair and at GTK holding the
+unparented widget until the next frame. Also tried and useless here:
+`window.unrealize()` on hide (RSS unchanged, only 9-36 MiB of video memory
+freed) and clearing Clapper's queue on stop.
 
-**What:** today the full shell is built even when starting minimized
-(`ui/mod.rs`, near line 383: it is built and then `hide_to_tray()`). After
-the window has been opened once, closing it to the tray keeps the window, its
-widget tree and the Vulkan renderer alive.
+Not tried: destroying the window on close-to-tray and building it again on
+open. That would also return the idle window's memory, but selection, scroll
+position, filters and the player position would have to be saved and
+restored.
 
-The large but clean option is to run the coordinator, the tray and storage in
-a GTK-free process. That process launches the GTK UI as a separate process on
-Open and lets it exit on close. The UI talks to the daemon over a Unix socket
-or D-Bus using the existing command/snapshot types, which are already the
-coordinator's only interface (`domain.rs`).
+### 2. Finalize writes every recording twice, through the document portal
 
-**Expected:** most of the 44 MB of file-backed GTK/libadwaita/GStreamer pages
-and most of the 15 MB anon go away while in the tray. The target is unknown:
-**measure it before committing**. A throwaway `main` that runs only
-`coordinator::start` and `TrayBackend` gives the floor in about an hour.
+gpu-screen-recorder writes the recording and the concat rewrites it, both
+through `xdg-document-portal`'s FUSE mount when the folder is a portal grant.
+A 4.2 GB copy takes 0.8-1.1 s on the host path and 2.1-2.2 s through FUSE,
+with 1.7 s of portal CPU.
 
-File-backed pages are shared and reclaimable. The honest framing is "looks
-much smaller in system monitors" more than "frees 45 MB under memory
-pressure".
+- Staging in the app's own data directory would move the live writes off
+  FUSE but not reduce them.
+- The real win is not rewriting at all: check whether gpu-screen-recorder can
+  start a regular recording seeded with the last N seconds of the replay
+  buffer. Then the concat job and its temp files disappear.
 
-**Cheaper intermediate step** (do this first, and stop there if it is good
-enough):
-- Do not build the shell when starting minimized; build it on the first Open.
-- Destroy the window, rather than hiding it, on close-to-tray, and rebuild it
-  on Open.
+Test with the time from "activity ends" to "recording appears" on a 4 GB
+capture.
 
-Measure first the RSS after open → close-to-tray, which is not in the
-baseline above. If it stays at about 100 MB, this step recovers the anon and
-renderer share. It does not recover the mapped libraries.
+## Tried and dropped
 
-**Risk:**
-- Rebuilding the window loses UI state: selection, scroll position, filters
-  and player position. Persist whichever of those matter.
-- The single-instance and activation path in `main.rs` needs care.
-- The daemon split also changes the shutdown ordering that `main.rs` relies on
-  (the tray goes down first, then the coordinator flushes gsr).
+- **Daemon and UI as separate processes**: large, and tray-only is already
+  60-70 MB, two thirds of it shared library pages.
+- **Compact meter samples in the sidecar**: a tuple encoding would shrink a
+  19 MB sidecar about three times, but sidecars total 192 MB beside 53 GB of
+  video, loading takes 25-30 ms off the GTK thread, and old sidecars would
+  need a second reader.
+- **`gtk4paintablesink` instead of Clapper's sink**: would give GTK dmabuf
+  textures (no copy under Vulkan either, and graphics offload), but adds a
+  Rust GStreamer plugin to the Flatpak and Windows builds.
+- **`GSK_RENDERER=cairo`**: an empty window is about 30 MB smaller than with
+  OpenGL (10 MB smaller than with Vulkan), and video is composited on the CPU.
+- **Another allocator, more arena tuning**: the Flatpak already sets
+  `MALLOC_ARENA_MAX=2`; an idle window's heap is 30-40 MB.
+- **inotify instead of polling**: the coordinator polls every 50 ms while WoW
+  runs and once a second otherwise; idle CPU does not register.
+- **Faster parsing**: 0.03% of a core.
+- **Spell index without a parse step**: would save the 14 ms and about 20 MB
+  after the first meter view, for a generated format to maintain.
+- **Skipping the storage-limit pass on tag and protect edits**: it costs two
+  `stat` calls per recording.
 
-## 3. Stop routing capture and finalize I/O through the document portal
+## Measuring
 
-**What:** the recording directory is a portal grant. gsr writes, and the
-finalize job's FFmpeg trim+concat reads and rewrites the whole recording,
-through `xdg-document-portal`'s FUSE mount. That makes a 4 GB finalize copy
-roughly 2× slower and costs about 1.7 s of portal-daemon CPU per 4 GB.
-
-**Options:**
-- **(a)** Add `--filesystem=xdg-videos` (or similar), so that the default
-  location bypasses FUSE. This is a sandbox-permission change. Weigh it
-  against the Flathub review stance and the lint exceptions.
-- **(b)** Put the capture/staging root (the `separate_buffer_dir` machinery
-  already exists) in the app's own data dir. That data dir is not FUSE. Then
-  write only the final file into the portal path. This does not reduce I/O,
-  but it moves gsr's live writes off FUSE.
-- **(c)** The bigger win is to not rewrite the recording at all. Finalize
-  currently writes every recording twice: once by gsr and once by the concat.
-  That doubles SSD writes, about 4 GB extra per long key. Research whether
-  current gsr can start a regular recording seeded with the last N seconds of
-  the replay buffer. If it can, the trim+concat job (`media_jobs.rs`, near
-  line 243) and its temp files disappear.
-
-**Test:** time "end of activity → recording appears in library" on a 4 GB
-capture before and after. Also check that portal-granted non-default
-locations still work.
-
-## 4. Compact meter storage
-
-**What:** each 500 ms sample is a JSON object with repeated keys (`at_ms`,
-`amount`, `hits`, `overheal`, `min`, `max`) per spell and per target per actor
-per fight. A 15 MB sidecar is >99% this.
-
-Store samples columnar instead, for example
-`{"start": 460500, "step": 500, "amount": [...], "hits": [...], ...}` with
-implicit timestamps and sparse gaps encoded. Alternatively, move the meter to
-a separate `.meter` file in a compact form, which lets the sidecar stay tiny
-and human-readable.
-
-**Expected:**
-- Sidecars shrink about 5 to 10× (more if compressed).
-- `load_meter` drops from about 25 ms to a few ms.
-- The +15 MB retained per selected recording drops if the in-memory
-  `MeterData` also stores samples as packed `Vec<u32>` instead of
-  per-sample structs.
-
-**Risk:** this is a schema change.
-- Old sidecars must keep loading. Keep the old deserializer behind
-  `schema_version`.
-- A background one-time rewrite must use temp-file+rename, and it must never
-  run while a recording is being finalized.
-- The goldens in `tests/native/` need regenerating.
-
-Rewriting the 71 MB legacy sidecar also removes the +67 MB scan peak it causes
-on every start.
-
-## 5. Spell DB without a parse step
-
-**What:** on the first meter view the app parses 13 MB of JSON into an
-86,738-entry `HashMap`: 14 ms, +8 MB index, and about 13 MB of the mapping
-paged in. The alternative is to generate a sorted binary index at build time,
-for example name → (description offset, icon offset), in
-`scripts/fetch-spell-data.py` or `build.rs`. Then binary-search it straight
-out of the mmapped gresource.
-
-**Expected:** about 20 MB less RSS after the first meter view, and zero parse
-time.
-
-**Risk:** low, but it adds a generated format to maintain. Do this only if
-items 2 and 4 make meter-view RSS the thing people notice.
-
-## Measured and not worth pursuing
-
-- **Combat log parsing and activity engine:** 0.03% of a core. Interning
-  strings or a zero-copy parser would not show up anywhere.
-- **`GSK_RENDERER=cairo`:** saves about 10 MB and 11 threads with an empty
-  window, but composites video on the CPU. Only revisit this after testing
-  1440p60 AV1 playback, and probably not even then.
-- **`GSK_RENDERER=ngl`:** about 2× RSS. Keep the default Vulkan renderer.
-- **Allocator swap (mimalloc/jemalloc), more arena tuning:** the arena limit
-  is already set, and an empty window's anon heap is about 25 MB. There is
-  little to win.
-- **Replacing the 50 ms coordinator poll with inotify:** idle CPU is already
-  about 0.1%.
-
-## Measurement recipes
-
-The RSS split comes from `/proc/<pid>/status` (`RssAnon`, `RssFile`,
-`RssShmem`), read 20 s after launch. Use a throwaway config so the
-release-notes view does not inflate the number. Flatpak resets
-`XDG_CONFIG_HOME`, so set it inside the sandbox:
+`scripts/qa/qa.sh` (see `tests/README.md`) runs a development build on a
+headless compositor with a throwaway config and a hard-linked copy of a real
+library, clicks, and prints RSS, VRAM and CPU:
 
 ```bash
-flatpak run --command=sh io.github.JohanWes.WarcraftRustcorder \
-  -c "GSK_RENDERER=... XDG_CONFIG_HOME=$HOME/.var/app/io.github.JohanWes.WarcraftRustcorder/qa/config exec warcraft-rustcorder"
+cargo build --manifest-path native/Cargo.toml --release --features development
+scripts/qa/qa.sh library ~/Videos/"Warcraft Recorder"
+scripts/qa/qa.sh start native/target/release/warcraft-rustcorder
+scripts/qa/qa.sh click 140 360 && scripts/qa/qa.sh click 900 688   # pick a recording
+scripts/qa/qa.sh stats 10
+scripts/qa/qa.sh stop
 ```
 
-The throwaway config is a copy of the real one with:
-- `last_seen_version` set to the installed version
-- `storage.recording_dir.path` pointed at an empty dir under
-  `~/.var/app/<id>/`
-- `interface.start_minimized` set as needed
+- Compare like with like: a first run after a Mesa update, or with a new
+  `XDG_CACHE_HOME`, compiles shaders and reads about 60 MB higher until the
+  heap is trimmed.
+- A Flatpak build runs on the same compositor (start it with `qa.sh start`
+  and stop only the app), with the installed app closed, because the build
+  has the release app ID:
 
-Delete it afterwards.
+  ```bash
+  export WAYLAND_DISPLAY=$(cat ~/.cache/wr-qa/wayland-display)
+  flatpak build --socket=wayland --device=dri --socket=pulseaudio \
+    --socket=session-bus --filesystem=$HOME/.cache/wr-qa \
+    --env=WAYLAND_DISPLAY=$WAYLAND_DISPLAY \
+    --env=XDG_CONFIG_HOME=$HOME/.cache/wr-qa/config \
+    --env=XDG_CACHE_HOME=$HOME/.cache/wr-qa/cache \
+    --env=PULSE_SINK=wr-qa --env=MALLOC_ARENA_MAX=2 \
+    build-dir warcraft-rustcorder
+  ```
 
-For library-level timings, use a small binary crate depending on
-`warcraft-rustcorder = { path = ".../native" }` that calls `Storage::scan`,
-`storage::load_meter`, `SpellDb::parse`, or `parser::parse_line` +
-`ActivityEngine::handle`, and reads `VmHWM`/`VmRSS` around the call. Build
-these outside the repo.
+  `flatpak build` applies none of the manifest's finish-args, hence the
+  explicit sockets and `MALLOC_ARENA_MAX`. Its home is temporary, hence the
+  cache folder: without it every run compiles its shaders again. Some
+  symbolic icons show as placeholders there; the installed app has them.
+- Where the main thread spends its time: `eu-stack -p PID` a few dozen times.
+  With `kernel.yama.ptrace_scope=1` the app has to allow it first, for
+  example through an `LD_PRELOAD` shim that calls
+  `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)`.
+- Library-level timings: a small binary crate outside the repo that depends
+  on `warcraft-rustcorder = { path = ".../native" }` and reads
+  `VmHWM`/`VmRSS` around `Storage::scan`, `storage::load_meter` or
+  `SpellDb::parse`.

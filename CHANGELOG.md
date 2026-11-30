@@ -7,6 +7,23 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## Unreleased
+
+### Changed
+- Linux: playing a recording uses about a fifth of the CPU it did. The window
+  is drawn with OpenGL, which shows the video without copying each frame;
+  `GSK_RENDERER=vulkan` brings the previous renderer back.
+- Linux: the first start after a graphics driver update no longer holds on to
+  about 60 MB of memory.
+- The bar under the library is always there, so the table no longer moves
+  when a recording is selected. With nothing selected it shows how many
+  recordings are listed and how much storage the library uses.
+- Deselecting the last selected recording unloads it from the player.
+
+### Fixed
+- Right-clicking anywhere on a library row opens its menu, not only on the
+  name.
+
 ## 1.0.20 - 2026-11-10
 
 ### Changed
