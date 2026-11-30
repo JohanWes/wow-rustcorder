@@ -16,8 +16,8 @@ Linux, window on a 1920x1080 headless sway output, warm shader cache:
 |---|---|---|---|
 | Tray only (started minimized) | 60-70 MB | none | 0% |
 | Window open, nothing loaded | 120-150 MB | 70 MiB | 0% |
-| Playing a recording | 225-250 MB | 390-470 MiB | 4-6% |
-| Closed to the tray after playing | 220-230 MB | as while playing | 0% |
+| Playing a recording | 210-250 MB | 360-470 MiB | 4-6% |
+| Closed to the tray after playing | 190-230 MB | as while playing | 0% |
 
 The higher idle figure is a host build, the lower one the Flatpak.
 
@@ -59,35 +59,90 @@ Elsewhere:
 
 ## Open
 
-### 1. The player keeps its decoder and video memory after unloading
+### 1. The player keeps memory after unloading
 
 Unloading a recording stops Clapper's pipeline but keeps it; closing to the
-tray with one loaded only pauses it. Video memory usually stays at the playing level
-(390-415 MiB; once it fell to 220 MiB after a few redraws) and RSS stays
-70-100 MB above an idle window. That is held while the game runs, which is
-when it matters.
+tray with one loaded only pauses it. Host build, same session:
 
-Tried: dropping the whole backend on unload (unparent the `ClapperGtk.Video`,
-disconnect every player signal on the GTK thread, drop the objects).
+| State | RSS (anonymous) | VRAM |
+|---|---|---|
+| Window open, nothing loaded | 148 MB (38) | 73 MiB |
+| Playing | 220 MB (88) | 364-419 MiB |
+| Unloaded, window open | 215-219 MB (82-86) | 218-382 MiB |
+| Then closed to the tray | 194-197 MB (62) | unchanged |
 
-- Without the explicit disconnects it crashed: GStreamer drops the last
+The last row is 47 MB of RSS (24 MB anonymous) and 145-310 MiB of video
+memory above an idle window; an idle window hidden to the tray was not
+measured, and the app as shipped only pauses, so its tray state keeps the
+playing level. That is roughly what a fix that keeps the window can return.
+Destroying the window could return its 73 MiB too. Libraries and one-time
+GStreamer, VA and Mesa state stay loaded whatever is freed, so the 60-70 MB
+of a tray-only start is out of reach.
+
+What is known:
+
+- The decoder's surfaces are not it. A `GST_DEBUG=bufferpool:5` trace shows
+  the VA pool (11 surfaces, 87 MiB) finalized at stop.
+- The pool of RGBA textures the video is converted into (`glbufferpool1`,
+  2 x 19 MiB) is not finalized at stop.
+- All remaining video memory is billed to one DRM client, which GTK's
+  renderer and Clapper's OpenGL context share, so the split between them is
+  not visible in `fdinfo`.
+- The level after unloading differs on every run, mostly in steps of about
+  26 MiB, the size of one RGBA frame with mipmaps. GTK's renderer makes
+  such copies when it draws the video much smaller than the recording, as
+  on the 1920x1080 test output and in the default 1440x900 window. In one
+  run each, `GSK_GPU_DISABLE=mipmap` played at 262 MiB (230 MiB after
+  unloading) and `GSK_CACHE_TIMEOUT=1` left 217 MiB after unloading, 170
+  after a few redraws and 160 in the tray. GTK only seems to clean its
+  cache when it draws, which a hidden window never does. Even so 90-160 MiB
+  above idle stayed.
+- Not measured: how much of the rest is Mesa keeping freed buffers for
+  reuse, and whether a window that needs no mipmaps plays lower.
+- Clapper's sink keeps the last frame's texture, and through it one buffer,
+  until the next recording's first frame (`gstclapperimporter.c`: a snapshot
+  replaces `buffer` but never clears `texture`). A patched plugin that
+  drops both at stop gave 167, 193 and 324 MiB against 218-382 without:
+  nothing visible in that spread, and the buffer only returns to the pool
+  above anyway.
+- Unloading and every experiment here left the anonymous memory where it
+  was. Only hiding the window lowers it, to 62 MB.
+
+Tried and useless:
+
+- Dropping the backend on unload (unparent the `ClapperGtk.Video`,
+  disconnect every player signal on the GTK thread, drop the objects).
+  Without the disconnects it crashed at release: GStreamer drops the last
   player reference on a streaming thread and the closures hold GTK-thread
-  state ("Value dropped on a different thread").
-- With them there is no crash, but the player is not finalized: threads stay
-  at 55-57 and video memory at about 410 MiB until the next recording is
-  loaded, when the old one finally goes (two DRM clients become one).
+  state. With them the player is still not finalized until the next
+  recording loads; what holds it was not found.
+- Destroying the window on close-to-tray and dropping the `Shell`: the
+  video memory fell from 410 to 327 MiB, RSS stayed at 220 MB and the
+  player kept running paused. Destroying a window breaks cycles through
+  widget signals only. The ones that survive go through other objects:
+  `clapper::Player`'s signal handlers hold `Rc<player::Inner>`, which owns
+  the backend (`player.rs` `connect_backend`); the timeline's and meter's
+  seek callbacks hold it too, and the meter holds itself through its
+  action group; the library's filter, filter model and selection handlers
+  hold the library, whose `on_select` callback holds the player;
+  `make_sink` in `window.rs` holds the window, itself, and is registered
+  on the application's actions; the style manager's dark-mode handler
+  holds the window.
+- Setting the detached video sink bin to `NULL` after stop,
+  `window.unrealize()` on hide (9-36 MiB), clearing Clapper's queue on stop.
 
-So something still holds the old Video or Player after release. Next step:
-weak-ref notifies on both objects to see whether and on which thread they are
-finalized, then look at Clapper's sink/paintable pair and at GTK holding the
-unparented widget until the next frame. Also tried and useless here:
-`window.unrealize()` on hide (RSS unchanged, only 9-36 MiB of video memory
-freed) and clearing Clapper's queue on stop.
+Left to try, in rising cost:
 
-Not tried: destroying the window on close-to-tray and building it again on
-open. That would also return the idle window's memory, but selection, scroll
-position, filters and the player position would have to be saved and
-restored.
+1. Weak-ref notifies on `ClapperGtk.Video` and `Clapper.Player` in the
+   drop-the-backend prototype, to find what holds the player until the next
+   load and whether the texture pool goes with it.
+2. Stop instead of pause on close-to-tray, draw one more frame so GTK
+   cleans its cache, and restore the recording paused at its position on
+   open. Measure first: stopping alone left RSS where it was and video
+   memory anywhere up to 382 MiB.
+3. Break the cycles listed above so the window can be destroyed on
+   close-to-tray and built again on open. Selection, scroll position,
+   filters and the player position would have to be saved and restored.
 
 ### 2. Finalize writes every recording twice, through the document portal
 
