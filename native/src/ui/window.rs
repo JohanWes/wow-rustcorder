@@ -207,6 +207,10 @@ impl Shell {
             super::windows_native::setup(&window);
             super::windows_diag::attach(&window);
         }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        window.connect_visible_notify(|_| {
+            gtk4::glib::timeout_add_seconds_local_once(5, trim_heap);
+        });
 
         // Mirror the active theme onto the window so project CSS can darken
         // the class/outcome colors for light-theme contrast (WCAG AA).
@@ -651,6 +655,18 @@ impl Shell {
                 }
             });
         });
+    }
+}
+
+/// Compiling the renderer's shaders and playing a recording leave freed heap
+/// that glibc keeps for itself: about 60 MB on the first start after a driver
+/// update, when every shader is compiled. Hand it back once the window has
+/// settled after being shown or hidden.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap() {
+    // SAFETY: only releases free heap pages; safe at any time.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 

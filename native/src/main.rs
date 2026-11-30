@@ -33,6 +33,8 @@ fn main() {
         enable_gpu_rendering();
         isolate_gstreamer();
     }
+    #[cfg(target_os = "linux")]
+    render_with_opengl();
     let setup = match coordinator::Setup::from_environment() {
         Ok(setup) => setup,
         Err(error) => {
@@ -144,6 +146,21 @@ fn enable_gpu_rendering() {
     }
     // SAFETY: single-threaded here; nothing else reads the environment yet.
     unsafe { std::env::set_var("GDK_DEBUG", flags) };
+}
+
+/// Clapper hands GTK its video frames as OpenGL textures. GTK's default
+/// Vulkan renderer cannot draw those: it reads every frame back to the CPU
+/// and uploads it again on the main thread, which at 3440x1440 and 60 fps
+/// cost a quarter of a core during playback against a twentieth with OpenGL.
+/// The OpenGL renderer adds about 35 MB while a window is open. A renderer
+/// the user chose (`GSK_RENDERER=vulkan`) is left alone. Runs before any
+/// other thread exists.
+#[cfg(target_os = "linux")]
+fn render_with_opengl() {
+    if std::env::var_os("GSK_RENDERER").is_none_or(|value| value.is_empty()) {
+        // SAFETY: single-threaded here; nothing else reads the environment yet.
+        unsafe { std::env::set_var("GSK_RENDERER", "opengl") };
+    }
 }
 
 /// A panic is logged before the default hook prints it: the Windows build
