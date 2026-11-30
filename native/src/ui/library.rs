@@ -28,12 +28,17 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use warcraft_rustcorder::coordinator::{AppSnapshot, Command};
-use warcraft_rustcorder::domain::{ActivityDetails, Category, LibraryEntry, Outcome, RecordingId};
+use warcraft_rustcorder::domain::{
+    ActivityDetails, Category, LibraryEntry, Outcome, RecordingId, StorageLimit,
+};
 
 use super::filters::{self, Chip};
 use super::{ActionSink, LayoutStore, ShellAction};
 
 const MAX_VISIBLE_SUGGESTIONS: usize = 100;
+
+/// Names the right-click gesture on GTK's row widgets, to find it again.
+const ROW_MENU_GESTURE: &str = "wr-row-menu";
 
 /// What the player area needs when a single row is chosen.
 #[derive(Clone, Debug)]
@@ -407,9 +412,11 @@ struct State {
     suggestions_active: Cell<bool>,
     rebuilding_store: Cell<bool>,
     category: RefCell<Option<Category>>,
-    /// A protect/tag/delete is in flight; the bulk bar stays disabled until the
-    /// authoritative snapshot arrives.
+    /// A protect/tag/delete is in flight; the footer's buttons stay disabled
+    /// until the authoritative snapshot arrives.
     mutation_pending: Cell<bool>,
+    /// The library's size against its limit, as the footer words it.
+    storage: RefCell<String>,
     /// The row the context menu was opened on, resolved again when an action
     /// runs so it acts on the current snapshot's row.
     menu_target: RefCell<Option<RecordingId>>,
@@ -446,8 +453,7 @@ struct Inner {
     date_label: gtk4::Label,
     from_calendar: gtk4::Calendar,
     to_calendar: gtk4::Calendar,
-    bulk_bar: gtk4::Revealer,
-    bulk_count: gtk4::Label,
+    footer_label: gtk4::Label,
     protect_button: gtk4::Button,
     delete_button: gtk4::Button,
     row_menu: gtk4::PopoverMenu,
@@ -559,32 +565,32 @@ impl Library {
         chips_row.append(&clear_button);
         chips_row.set_visible(false);
 
-        // Bulk action bar (revealed while rows are selected).
-        let bulk_count = gtk4::Label::new(Some("Selection"));
-        bulk_count.set_hexpand(true);
-        bulk_count.set_xalign(0.0);
+        // Footer: what the table and the library hold, or the selection and
+        // its actions. Always there, so the table never moves under a click.
+        let footer_label = gtk4::Label::new(None);
+        footer_label.set_hexpand(true);
+        footer_label.set_xalign(0.0);
+        footer_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         let protect_button = gtk4::Button::with_label("Protect");
+        protect_button.set_sensitive(false);
         let delete_button = gtk4::Button::with_label("Delete");
-        delete_button.add_css_class("destructive-action");
-        let bulk_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        bulk_inner.set_margin_top(6);
-        bulk_inner.set_margin_bottom(6);
-        bulk_inner.set_margin_start(12);
-        bulk_inner.set_margin_end(12);
-        bulk_inner.append(&bulk_count);
-        bulk_inner.append(&protect_button);
-        bulk_inner.append(&delete_button);
-        let bulk_bar = gtk4::Revealer::new();
-        bulk_bar.set_transition_type(gtk4::RevealerTransitionType::SlideUp);
-        bulk_bar.set_child(Some(&bulk_inner));
-        bulk_bar.set_reveal_child(false);
+        delete_button.set_sensitive(false);
+        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        footer.set_margin_top(6);
+        footer.set_margin_bottom(6);
+        footer.set_margin_start(12);
+        footer.set_margin_end(12);
+        footer.append(&footer_label);
+        footer.append(&protect_button);
+        footer.append(&delete_button);
 
         let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         widget.append(&toolbar);
         widget.append(&chips_row);
         widget.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         widget.append(&stack);
-        widget.append(&bulk_bar);
+        widget.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        widget.append(&footer);
 
         // One context menu for every row; its `row.*` actions live on `widget`.
         let row_menu = gtk4::PopoverMenu::from_model(None::<&gio::MenuModel>);
@@ -611,8 +617,7 @@ impl Library {
             date_label,
             from_calendar,
             to_calendar,
-            bulk_bar,
-            bulk_count,
+            footer_label,
             protect_button,
             delete_button,
             row_menu,
@@ -625,6 +630,7 @@ impl Library {
                 rebuilding_store: Cell::new(false),
                 category: RefCell::new(None),
                 mutation_pending: Cell::new(false),
+                storage: RefCell::new(String::new()),
                 menu_target: RefCell::new(None),
                 deleting: RefCell::new(Vec::new()),
                 entries: RefCell::new(None),
@@ -663,11 +669,12 @@ impl Inner {
                 this.state.date_range.get(),
             )
         });
-        // React to filter results: empty state, suggestions, and the bulk bar.
+        // React to filter results: empty state, suggestions, and the footer.
         let this = Rc::clone(self);
         self.filter_model.connect_items_changed(move |_, _, _, _| {
             if !this.state.rebuilding_store.get() {
                 this.after_filter_change();
+                this.update_footer(&this.selected_rows());
             }
         });
     }
@@ -926,8 +933,11 @@ impl Inner {
                 id: row.id.clone(),
                 viewpoints: row.correlated_ids.clone(),
             }));
+        } else if count == 0 && !self.state.rebuilding_store.get() {
+            // Deselecting the last row unloads it, like deleting it does.
+            (self.on_select)(None);
         }
-        self.update_bulk_bar(&selected);
+        self.update_footer(&selected);
     }
 
     fn selected_rows(&self) -> Vec<Rc<RowModel>> {
@@ -943,22 +953,34 @@ impl Inner {
         rows
     }
 
-    fn update_bulk_bar(&self, selected: &[Rc<RowModel>]) {
-        if selected.is_empty() {
-            self.bulk_bar.set_reveal_child(false);
-            return;
-        }
-        self.bulk_bar.set_reveal_child(true);
+    fn update_footer(&self, selected: &[Rc<RowModel>]) {
         let rows = selected.len();
-        self.bulk_count
-            .set_text(&format!("{rows} recording{} selected", plural(rows)));
+        let text = if rows > 0 {
+            format!("{rows} recording{} selected", plural(rows))
+        } else if self.state.category.borrow().is_none() {
+            // Nothing is known before the first snapshot.
+            String::new()
+        } else {
+            let shown = self.filter_model.n_items() as usize;
+            let storage = self.state.storage.borrow();
+            format!("{shown} recording{} · {storage}", plural(shown))
+        };
+        self.footer_label.set_text(&text);
         // Unless every selected viewpoint is protected the action is Protect;
         // only an all-protected selection unprotects.
-        let all_protected = selected.iter().all(|row| row.all_protected);
+        let all_protected = rows > 0 && selected.iter().all(|row| row.all_protected);
         self.protect_button.set_label(protect_label(all_protected));
-        let pending = self.state.mutation_pending.get();
-        self.protect_button.set_sensitive(!pending);
-        self.delete_button.set_sensitive(!pending);
+        let usable = rows > 0 && !self.state.mutation_pending.get();
+        self.protect_button.set_sensitive(usable);
+        self.delete_button.set_sensitive(usable);
+        // Red only while there is something to delete.
+        if rows > 0 {
+            self.footer_label.remove_css_class("dim-label");
+            self.delete_button.add_css_class("destructive-action");
+        } else {
+            self.footer_label.add_css_class("dim-label");
+            self.delete_button.remove_css_class("destructive-action");
+        }
     }
 
     fn bulk_set_protected(self: &Rc<Self>) {
@@ -1078,6 +1100,7 @@ impl Inner {
 
     fn apply(self: &Rc<Self>, snapshot: &AppSnapshot) {
         self.state.mutation_pending.set(false);
+        *self.state.storage.borrow_mut() = storage_text(snapshot);
         let category = snapshot.config.interface.selected_category.clone();
         let previous = self.state.category.replace(Some(category.clone()));
         let category_changed = previous.as_ref() != Some(&category);
@@ -1106,7 +1129,7 @@ impl Inner {
             // Progress, recorder-state, and active-timeline snapshots do not
             // change the library.  In particular, do not rebuild suggestion
             // sets or touch the virtualized store while FFmpeg reports work.
-            self.update_bulk_bar(&self.selected_rows());
+            self.update_footer(&self.selected_rows());
             return;
         }
         *self.state.entries.borrow_mut() = Some(Arc::clone(&snapshot.entries));
@@ -1136,8 +1159,8 @@ impl Inner {
                 .zip(self.store.iter::<BoxedAnyObject>())
                 .all(|(row, current)| current.is_ok_and(|current| &current == row));
         if !category_changed && unchanged {
-            // Nothing the table shows changed; re-enable the bulk bar only.
-            self.update_bulk_bar(&self.selected_rows());
+            // Nothing the table shows changed; refresh the footer only.
+            self.update_footer(&self.selected_rows());
             return;
         }
 
@@ -1187,7 +1210,7 @@ impl Inner {
             self.column_view
                 .scroll_to(0, None, gtk4::ListScrollFlags::NONE, None);
         }
-        self.update_bulk_bar(&self.selected_rows());
+        self.update_footer(&self.selected_rows());
     }
 
     /// The first index change after a delete carries its result; failures
@@ -1266,7 +1289,7 @@ impl Inner {
     }
 
     fn columns_for(self: &Rc<Self>, family: Family) -> Vec<gtk4::ColumnViewColumn> {
-        let mut columns = vec![self.star_column(), self.details_column()];
+        let mut columns = vec![self.star_column(), Self::details_column()];
         match family {
             Family::Raid => {
                 columns.push(text_column(
@@ -1382,6 +1405,42 @@ impl Inner {
             let button = gtk4::Button::new();
             button.add_css_class("flat");
             button.set_valign(gtk4::Align::Center);
+            // Right-click anywhere on the row opens its menu (protect, tag,
+            // reveal, delete), for whichever row the recycled cells show when
+            // pressed. The row widget is GTK's own and only reachable from a
+            // cell inside it, so this cell, the first in every table, hangs
+            // the gesture on it when it first appears.
+            let gesture = gtk4::GestureClick::new();
+            gesture.set_name(Some(ROW_MENU_GESTURE));
+            gesture.set_button(gtk4::gdk::BUTTON_SECONDARY);
+            let menu = Rc::clone(&this);
+            let weak_item = item.downgrade();
+            gesture.connect_pressed(move |gesture, _, x, y| {
+                if let (Some(row), Some(widget)) = (bound_row(&weak_item), gesture.widget()) {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    menu.show_row_menu(&row, &widget, x, y);
+                }
+            });
+            button.connect_map(move |button| {
+                if gesture.widget().is_none()
+                    && let Some(row) = row_widget(button)
+                {
+                    // Rebuilt columns leave the previous cell's gesture behind.
+                    let stale: Vec<gtk4::EventController> = row
+                        .observe_controllers()
+                        .iter::<glib::Object>()
+                        .flatten()
+                        .filter_map(|object| object.downcast().ok())
+                        .filter(|controller: &gtk4::EventController| {
+                            controller.name().as_deref() == Some(ROW_MENU_GESTURE)
+                        })
+                        .collect();
+                    for controller in &stale {
+                        row.remove_controller(controller);
+                    }
+                    row.add_controller(gesture.clone());
+                }
+            });
             // Connected once per cell; the bound row is read at click time, so
             // recycled cells always act on the row they currently show.
             let this = Rc::clone(&this);
@@ -1406,10 +1465,9 @@ impl Inner {
         column
     }
 
-    fn details_column(self: &Rc<Self>) -> gtk4::ColumnViewColumn {
+    fn details_column() -> gtk4::ColumnViewColumn {
         let factory = gtk4::SignalListItemFactory::new();
-        let this = Rc::clone(self);
-        factory.connect_setup(move |_, item| {
+        factory.connect_setup(|_, item| {
             let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
             let title = gtk4::Label::new(None);
             title.set_xalign(0.0);
@@ -1424,27 +1482,11 @@ impl Inner {
             text.set_valign(gtk4::Align::Center);
             text.append(&title);
             text.append(&tag);
-            let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            container.append(&text);
-            // Right-click menu with the full action set (protect/tag/reveal/
-            // delete), for whichever row the recycled cell shows when pressed.
-            let gesture = gtk4::GestureClick::new();
-            gesture.set_button(gtk4::gdk::BUTTON_SECONDARY);
-            let this = Rc::clone(&this);
-            let weak_item = item.downgrade();
-            gesture.connect_pressed(move |gesture, _, x, y| {
-                if let (Some(row), Some(widget)) = (bound_row(&weak_item), gesture.widget()) {
-                    gesture.set_state(gtk4::EventSequenceState::Claimed);
-                    this.show_row_menu(&row, &widget, x, y);
-                }
-            });
-            container.add_controller(gesture);
-            item.set_child(Some(&container));
+            item.set_child(Some(&text));
         });
         factory.connect_bind(|_, item| {
             let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
-            let container = item.child().and_downcast::<gtk4::Box>().unwrap();
-            let text = container.first_child().and_downcast::<gtk4::Box>().unwrap();
+            let text = item.child().and_downcast::<gtk4::Box>().unwrap();
             let title = text.first_child().and_downcast::<gtk4::Label>().unwrap();
             let tag = title.next_sibling().and_downcast::<gtk4::Label>().unwrap();
             let row = row_of(&item.item().unwrap());
@@ -1550,6 +1592,24 @@ fn viewpoint_ids(rows: &[Rc<RowModel>]) -> Vec<RecordingId> {
         .flat_map(|row| &row.correlated_ids)
         .cloned()
         .collect()
+}
+
+/// GTK's widget for the table row a cell sits in.
+fn row_widget(cell: &impl IsA<gtk4::Widget>) -> Option<gtk4::Widget> {
+    std::iter::successors(cell.parent(), |widget| widget.parent())
+        .find(|widget| widget.css_name() == "row")
+}
+
+/// The library's size against its limit, for the footer.
+fn storage_text(snapshot: &AppSnapshot) -> String {
+    let used = super::settings::gib(snapshot.storage_used_bytes);
+    match snapshot.config.storage.limit {
+        StorageLimit::Unlimited => format!("Library {used} GiB"),
+        StorageLimit::Gib(limit) if snapshot.protected_over_limit => {
+            format!("Library {used} of {limit} GiB, protected recordings exceed the limit")
+        }
+        StorageLimit::Gib(limit) => format!("Library {used} of {limit} GiB"),
+    }
 }
 
 /// The row a factory cell is bound to right now, if any.

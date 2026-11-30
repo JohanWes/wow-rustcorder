@@ -552,11 +552,13 @@ pub fn audio_model(devices: &[AudioDevice], selected: &str) -> (Vec<AudioDevice>
     (devices, index as u32)
 }
 
+/// Bytes as GiB with one decimal, the unit the storage limit is set in.
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024f64 * 1024.0 * 1024.0))
+}
+
 pub fn storage_summary(used_bytes: u64) -> String {
-    format!(
-        "Currently using {:.1} GiB.",
-        used_bytes as f64 / (1024f64 * 1024.0 * 1024.0)
-    )
+    format!("Currently using {} GiB.", gib(used_bytes))
 }
 
 // --- Widgets ---
