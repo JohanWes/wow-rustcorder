@@ -4,6 +4,14 @@ Commit subjects per release, written by `scripts/generate-release-notes.sh` and
 compiled into the binary: the "What's new" dialog reads the section matching the
 running version. Only `## <version>` headings and `- ` lines are parsed.
 
+## 1.0.21
+- Render with OpenGL on Linux and trim the heap after shader compilation
+- Keep the library footer in place and open the row menu from any column
+- Add a headless QA harness for driving the real app on Linux
+- Rewrite the performance notes and add unreleased changelog entries
+- Record what holds player memory after unloading in the performance notes
+- Give Classic players a class color when no spec-defining spell is seen
+
 ## 1.0.20
 - Poll log folders once a second while WoW is not running
 - Remove the unused Devel GSettings schema and a duplicated comment
