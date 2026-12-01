@@ -152,8 +152,8 @@ bundle() {
     gtk4-update-icon-cache -q -t -f "$app/share/icons/Adwaita" || true
 
     mkdir -p "$app/share/warcraft-rustcorder"
-    cp "$(ls -t native/target/release/build/warcraft-rustcorder-*/out/spells.gresource | head -1)" \
-        "$app/share/warcraft-rustcorder/"
+    glib-compile-resources --sourcedir=data \
+        --target "$app/share/warcraft-rustcorder/spells.gresource" data/spells.gresource.xml
 
     licenses
     check_imports
