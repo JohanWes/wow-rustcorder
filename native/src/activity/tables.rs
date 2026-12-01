@@ -556,12 +556,62 @@ static CLASSIC_UNIQUE_SPEC_SPELLS: &[(&str, u16)] = &[
     ("Lava Burst", 262), ("Thunderstorm", 262), ("Feral Spirit", 263),
     ("Riptide", 264), ("Haunt", 265), ("Metamorphosis", 266),
     ("Chaos Bolt", 267), ("Mortal Strike", 71), ("Bloodthirst", 72),
-    ("Shockwave", 73),
+    ("Shockwave", 73), ("Keg Smash", 268), ("Fists of Fury", 269),
+    ("Enveloping Mist", 270), ("Renewing Mist", 270),
 ];
 
 #[rustfmt::skip]
 static CLASSIC_UNIQUE_SPEC_AURAS: &[(&str, u16)] = &[
     ("Borrowed Time", 256), ("Unstable Affliction", 265), ("The Art of War", 70),
+];
+
+/// Common spells only one class has, keyed to the game's own ID for that
+/// class without a spec ("Initial"). Classic logs carry no spec, so these
+/// give a player a class before, or without, a spell from the table above.
+/// Spells that Symbiosis lends to another class in Mists are left out.
+#[rustfmt::skip]
+static CLASSIC_CLASS_SPELLS: &[(&str, u16)] = &[
+    ("Death Strike", 1455), ("Icy Touch", 1455), ("Plague Strike", 1455),
+    ("Obliterate", 1455), ("Scourge Strike", 1455), ("Blood Boil", 1455),
+    ("Rune Strike", 1455), ("Frost Strike", 1455), ("Horn of Winter", 1455),
+    ("Moonfire", 1447), ("Starfire", 1447), ("Regrowth", 1447),
+    ("Wild Growth", 1447), ("Shred", 1447), ("Rake", 1447), ("Lacerate", 1447),
+    ("Faerie Fire", 1447), ("Cat Form", 1447), ("Bear Form", 1447),
+    ("Maul", 1447), ("Swipe", 1447),
+    ("Auto Shot", 1448), ("Arcane Shot", 1448), ("Steady Shot", 1448),
+    ("Cobra Shot", 1448), ("Multi-Shot", 1448), ("Kill Shot", 1448),
+    ("Serpent Sting", 1448), ("Kill Command", 1448), ("Aimed Shot", 1448),
+    ("Fireball", 1449), ("Frostbolt", 1449), ("Arcane Missiles", 1449),
+    ("Arcane Blast", 1449), ("Arcane Explosion", 1449), ("Scorch", 1449),
+    ("Fire Blast", 1449), ("Pyroblast", 1449), ("Ice Lance", 1449),
+    ("Living Bomb", 1449),
+    ("Jab", 1450), ("Tiger Palm", 1450), ("Blackout Kick", 1450),
+    ("Rising Sun Kick", 1450), ("Spinning Crane Kick", 1450),
+    ("Rushing Jade Wind", 1450), ("Expel Harm", 1450), ("Chi Wave", 1450),
+    ("Soothing Mist", 1450),
+    ("Judgment", 1451), ("Judgement", 1451), ("Templar's Verdict", 1451),
+    ("Exorcism", 1451), ("Hammer of Wrath", 1451), ("Flash of Light", 1451),
+    ("Holy Light", 1451), ("Hammer of the Righteous", 1451),
+    ("Shield of the Righteous", 1451), ("Holy Radiance", 1451),
+    ("Power Word: Shield", 1452), ("Smite", 1452), ("Flash Heal", 1452),
+    ("Renew", 1452), ("Prayer of Mending", 1452), ("Prayer of Healing", 1452),
+    ("Holy Fire", 1452), ("Mind Blast", 1452), ("Mind Flay", 1452),
+    ("Shadow Word: Pain", 1452),
+    ("Sinister Strike", 1453), ("Eviscerate", 1453), ("Slice and Dice", 1453),
+    ("Rupture", 1453), ("Backstab", 1453), ("Dispatch", 1453),
+    ("Envenom", 1453), ("Fan of Knives", 1453), ("Hemorrhage", 1453),
+    ("Lightning Bolt", 1444), ("Chain Lightning", 1444), ("Earth Shock", 1444),
+    ("Flame Shock", 1444), ("Frost Shock", 1444),
+    ("Healing Wave", 1444), ("Chain Heal", 1444), ("Healing Surge", 1444),
+    ("Stormstrike", 1444), ("Lava Lash", 1444),
+    ("Shadow Bolt", 1454), ("Corruption", 1454), ("Immolate", 1454),
+    ("Incinerate", 1454), ("Soul Fire", 1454), ("Conflagrate", 1454),
+    ("Drain Soul", 1454), ("Malefic Grasp", 1454), ("Curse of Agony", 1454),
+    ("Agony", 1454),
+    ("Heroic Strike", 1446), ("Overpower", 1446), ("Colossus Smash", 1446),
+    ("Slam", 1446), ("Execute", 1446), ("Thunder Clap", 1446),
+    ("Sunder Armor", 1446), ("Devastate", 1446), ("Shield Slam", 1446),
+    ("Raging Blow", 1446), ("Whirlwind", 1446),
 ];
 
 fn spell_lookup(table: &[(&'static str, u16)], name: &str) -> Option<u16> {
@@ -581,6 +631,15 @@ pub(super) fn classic_unique_spec(spell: &str) -> Option<u16> {
 
 pub(super) fn classic_unique_aura(spell: &str) -> Option<u16> {
     spell_lookup(CLASSIC_UNIQUE_SPEC_AURAS, spell)
+}
+
+pub(super) fn classic_class(spell: &str) -> Option<u16> {
+    spell_lookup(CLASSIC_CLASS_SPELLS, spell)
+}
+
+/// Whether `spec` is a class without a spec, as `classic_class` returns.
+pub(super) fn is_class_only(spec: u16) -> bool {
+    matches!(spec, 1444 | 1446..=1456 | 1465)
 }
 
 // --- MD5 (RFC 1321) for the activity hash ---

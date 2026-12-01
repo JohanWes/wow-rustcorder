@@ -82,21 +82,23 @@ impl Chip {
 }
 
 /// Spec id → the owning class's CSS class, for class-colored player names.
+/// The last ID of each class is the game's "Initial" spec: a class without a
+/// spec, which is all a Classic log may reveal about a player.
 pub fn class_css_class(spec_id: u16) -> Option<&'static str> {
     Some(match spec_id {
-        250..=252 => "wr-class-death-knight",
-        577 | 581 | 1480 => "wr-class-demon-hunter",
-        102..=105 => "wr-class-druid",
-        1467 | 1468 | 1473 => "wr-class-evoker",
-        253..=255 => "wr-class-hunter",
-        62..=64 => "wr-class-mage",
-        268..=270 => "wr-class-monk",
-        65 | 66 | 70 => "wr-class-paladin",
-        256..=258 => "wr-class-priest",
-        259..=261 => "wr-class-rogue",
-        262..=264 => "wr-class-shaman",
-        265..=267 => "wr-class-warlock",
-        71..=73 => "wr-class-warrior",
+        250..=252 | 1455 => "wr-class-death-knight",
+        577 | 581 | 1480 | 1456 => "wr-class-demon-hunter",
+        102..=105 | 1447 => "wr-class-druid",
+        1467 | 1468 | 1473 | 1465 => "wr-class-evoker",
+        253..=255 | 1448 => "wr-class-hunter",
+        62..=64 | 1449 => "wr-class-mage",
+        268..=270 | 1450 => "wr-class-monk",
+        65 | 66 | 70 | 1451 => "wr-class-paladin",
+        256..=258 | 1452 => "wr-class-priest",
+        259..=261 | 1453 => "wr-class-rogue",
+        262..=264 | 1444 => "wr-class-shaman",
+        265..=267 | 1454 => "wr-class-warlock",
+        71..=73 | 1446 => "wr-class-warrior",
         _ => return None,
     })
 }

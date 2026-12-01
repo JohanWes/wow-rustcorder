@@ -23,6 +23,9 @@ project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 ### Fixed
 - Right-clicking anywhere on a library row opens its menu, not only on the
   name.
+- Classic: players keep their class color when the log shows none of the
+  few spells that give a spec away, and monks have one at all. Before, the
+  name in the library and the damage meter rows could stay uncolored.
 
 ## 1.0.20 - 2026-11-10
 

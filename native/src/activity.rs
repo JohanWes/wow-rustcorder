@@ -34,10 +34,10 @@ mod tables;
 
 use tables::{
     CURRENT_RETAIL_ENCOUNTERS, PartyType, arena_zone_name, battleground_name, classic_arena_name,
-    classic_battleground_name, classic_unique_aura, classic_unique_spec, difficulty_info,
-    difficulty_order, dungeon_encounter_name, dungeon_name, dungeon_timers, md5_hex,
-    mop_challenge_mode_name, mop_challenge_mode_timers, raid_lookup, raid_zone_id,
-    retail_battleground_name, retail_unique_spec,
+    classic_battleground_name, classic_class, classic_unique_aura, classic_unique_spec,
+    difficulty_info, difficulty_order, dungeon_encounter_name, dungeon_name, dungeon_timers,
+    is_class_only, md5_hex, mop_challenge_mode_name, mop_challenge_mode_timers, raid_lookup,
+    raid_zone_id, retail_battleground_name, retail_unique_spec,
 };
 pub(crate) use tables::{instance_name, raid_short_name};
 
@@ -1758,17 +1758,7 @@ fn handle_player_observed(
                         }
                     }
                 }
-                let combatant = &mut roster_mut(active).0.entries[index];
-                if combatant.spec_id.is_none() {
-                    let spec = if kind == PlayerObservationKind::CastSucceeded {
-                        classic_unique_spec(spell_name)
-                    } else {
-                        classic_unique_aura(spell_name)
-                    };
-                    if spec.is_some() {
-                        combatant.spec_id = spec;
-                    }
-                }
+                learn_classic_spec(&mut roster_mut(active).0.entries[index], kind, spell_name);
             }
             Rules::Era => {
                 let (combatants, player_guid) = roster_mut(active);
@@ -1776,13 +1766,33 @@ fn handle_player_observed(
                 if kind == PlayerObservationKind::CastSucceeded
                     && let Some(combatant) =
                         index.and_then(|i| roster_mut(active).0.entries.get_mut(i))
-                    && combatant.spec_id.is_none()
-                    && let Some(spec) = classic_unique_spec(spell_name)
                 {
-                    combatant.spec_id = Some(spec);
+                    learn_classic_spec(combatant, kind, spell_name);
                 }
             }
         }
+    }
+}
+
+/// Classic logs carry no spec. A spell only one spec has settles it; until
+/// one is seen, a spell only one class has gives the class alone.
+fn learn_classic_spec(
+    combatant: &mut CombatantState,
+    kind: PlayerObservationKind,
+    spell_name: &str,
+) {
+    if combatant.spec_id.is_some_and(|spec| !is_class_only(spec)) {
+        return;
+    }
+    let cast = kind == PlayerObservationKind::CastSucceeded;
+    let spec = if cast {
+        classic_unique_spec(spell_name)
+    } else {
+        classic_unique_aura(spell_name)
+    };
+    let known = combatant.spec_id.is_some();
+    if let Some(spec) = spec.or_else(|| (cast && !known).then(|| classic_class(spell_name))?) {
+        combatant.spec_id = Some(spec);
     }
 }
 
@@ -3181,6 +3191,31 @@ mod tests {
             finished.title.as_deref(),
             Some("Alpha - Naxxramas, Anub'Rekhan [40] (Kill)")
         );
+    }
+
+    #[test]
+    fn classic_class_is_known_before_the_spec() {
+        let mut engine = Engine::new(GameFlavor::Classic);
+        let actions = engine.feed(0, encounter_start(1107, "Anub'Rekhan", 9));
+        let ActivityAction::Begin { draft, .. } = &actions[0] else {
+            panic!("expected Begin");
+        };
+        let id = draft.id.clone();
+        let spec = |engine: &Engine| {
+            let active = engine.engine.classic.active.as_ref().unwrap();
+            active.combatants.get("Player-1-A").unwrap().spec_id
+        };
+        engine.feed(100, cast("Player-1-A", "Alpha-Realm", SELF_FLAGS, "Jab"));
+        assert_eq!(spec(&engine), Some(1450));
+        engine.feed(
+            200,
+            cast("Player-1-A", "Alpha-Realm", SELF_FLAGS, "Keg Smash"),
+        );
+        engine.feed(300, cast("Player-1-A", "Alpha-Realm", SELF_FLAGS, "Jab"));
+        assert_eq!(spec(&engine), Some(268));
+        engine.feed(60_000, encounter_end(9, true));
+        let finished = engine.take_finished(&id).unwrap();
+        assert_eq!(finished.player.unwrap().spec_id, Some(268));
     }
 
     #[test]
