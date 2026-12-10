@@ -37,6 +37,16 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.22" date="2026-12-10">
+      <description>
+        <p>
+          Searching the recordings list works again: the search box suggests
+          filters as you type, and Enter, Tab or a click adds one. Fullscreen
+          playback always fills the screen, with the controls floating over
+          the video and sliding away when the mouse is still.
+        </p>
+      </description>
+    </release>
     <release version="1.0.21" date="2026-12-01">
       <description>
         <p>
