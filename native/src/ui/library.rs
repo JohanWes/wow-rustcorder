@@ -535,6 +535,10 @@ impl Library {
         let suggestion_popover = gtk4::Popover::new();
         suggestion_popover.set_parent(&search);
         suggestion_popover.set_autohide(false);
+        // A click on a row would otherwise move focus into the popover and
+        // strand it there once the chip is added, so typing stops reaching the
+        // search entry.
+        suggestion_popover.set_can_focus(false);
         suggestion_popover.set_has_arrow(false);
         suggestion_popover.set_position(gtk4::PositionType::Bottom);
         suggestion_popover.set_child(Some(&suggestion_scroll));
@@ -680,13 +684,34 @@ impl Inner {
     }
 
     fn connect_search(self: &Rc<Self>) {
+        // Keyboard focus lives on the entry's inner text widget, never on the
+        // SearchEntry itself, so its `has-focus` stays false; a focus
+        // controller tracks focus anywhere inside the entry instead.
+        let focus = gtk4::EventControllerFocus::new();
+        // `changed` rather than the debounced `search-changed`, so a pending
+        // emission cannot reopen suggestions just dismissed with Escape.
+        // Typing brings dismissed suggestions back.
         let this = Rc::clone(self);
-        self.search.connect_search_changed(move |_| {
+        let tracker = focus.clone();
+        self.search.connect_changed(move |_| {
+            this.state.suggestions_active.set(tracker.contains_focus());
             this.refresh_suggestion_popover();
         });
         let this = Rc::clone(self);
-        self.search.connect_has_focus_notify(move |search| {
-            this.state.suggestions_active.set(search.has_focus());
+        focus.connect_enter(move |_| {
+            this.state.suggestions_active.set(true);
+            this.refresh_suggestion_popover();
+        });
+        let this = Rc::clone(self);
+        focus.connect_leave(move |_| {
+            this.state.suggestions_active.set(false);
+            this.refresh_suggestion_popover();
+        });
+        self.search.add_controller(focus);
+        // Escape dismisses the suggestions.
+        let this = Rc::clone(self);
+        self.search.connect_stop_search(move |_| {
+            this.state.suggestions_active.set(false);
             this.refresh_suggestion_popover();
         });
         // Enter accepts the top narrowed suggestion.
@@ -694,15 +719,26 @@ impl Inner {
         self.search.connect_activate(move |_| {
             this.accept_first_suggestion();
         });
-        // Tab also accepts the active suggestion instead of moving focus.
+        // A plain Tab also accepts the top shown suggestion for typed text;
+        // with nothing typed, nothing matching, the suggestions dismissed, or
+        // a modifier held, it moves focus as usual.
         let key = gtk4::EventControllerKey::new();
         let this = Rc::clone(self);
-        key.connect_key_pressed(move |_, keyval, _, _| {
-            if keyval == gtk4::gdk::Key::Tab && !this.state.available_narrowed().is_empty() {
-                this.accept_first_suggestion();
-                return glib::Propagation::Stop;
+        key.connect_key_pressed(move |_, keyval, _, modifiers| {
+            if keyval != gtk4::gdk::Key::Tab
+                || modifiers.intersects(gtk4::accelerator_get_default_mod_mask())
+                || !this.state.suggestions_active.get()
+                || this.search.text().trim().is_empty()
+            {
+                return glib::Propagation::Proceed;
             }
-            glib::Propagation::Proceed
+            match this.narrowed_suggestions().into_iter().next() {
+                Some(chip) => {
+                    this.add_chip(chip);
+                    glib::Propagation::Stop
+                }
+                None => glib::Propagation::Proceed,
+            }
         });
         self.search.add_controller(key);
 
@@ -807,9 +843,9 @@ impl Inner {
             self.refresh_available_suggestions();
         }
         self.rebuild_suggestion_model(&self.search.text());
-        if self.search.has_focus() && self.suggestion_model.n_items() > 0 {
+        if self.suggestion_model.n_items() > 0 {
             self.suggestion_popover.popup();
-        } else if self.suggestion_model.n_items() == 0 {
+        } else {
             self.suggestion_popover.popdown();
         }
     }
@@ -825,13 +861,18 @@ impl Inner {
             .splice(0, self.suggestion_model.n_items(), &suggestions);
     }
 
+    /// The suggestions matching the typed text, rebuilt first if the rows
+    /// changed since, so keyboard acceptance never sees a stale list.
+    fn narrowed_suggestions(&self) -> Vec<Chip> {
+        if self.state.suggestions_dirty.get() {
+            self.refresh_available_suggestions();
+        }
+        self.state.available_narrowed_with(&self.search.text())
+    }
+
     fn accept_first_suggestion(self: &Rc<Self>) {
-        if let Some(chip) = self
-            .state
-            .available_narrowed_with(&self.search.text())
-            .first()
-        {
-            self.add_chip(chip.clone());
+        if let Some(chip) = self.narrowed_suggestions().into_iter().next() {
+            self.add_chip(chip);
         }
     }
 
@@ -1570,10 +1611,6 @@ impl Inner {
 }
 
 impl State {
-    fn available_narrowed(&self) -> Vec<Chip> {
-        self.available_narrowed_with("")
-    }
-
     fn available_narrowed_with(&self, query: &str) -> Vec<Chip> {
         filters::narrow(
             &self.available.borrow(),

@@ -14,6 +14,12 @@ project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
   bottom of the video and slide away after a moment without mouse movement,
   instead of shrinking the video while they are shown.
 
+### Fixed
+- Searching the recordings list works again. Focusing the search box shows
+  the filter suggestions, typing narrows them, and Enter, Tab or a click adds
+  the filter; before, nothing happened. Escape hides the suggestions, and Tab
+  with nothing typed moves on instead of adding a filter.
+
 ## 1.0.21 - 2026-12-01
 
 ### Changed
