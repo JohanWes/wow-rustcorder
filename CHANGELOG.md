@@ -7,6 +7,13 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## Unreleased
+
+### Changed
+- Fullscreen playback always fills the screen. The controls float over the
+  bottom of the video and slide away after a moment without mouse movement,
+  instead of shrinking the video while they are shown.
+
 ## 1.0.21 - 2026-12-01
 
 ### Changed

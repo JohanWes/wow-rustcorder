@@ -32,7 +32,7 @@ const SPEEDS: [f64; 4] = [0.25, 0.5, 1.0, 2.0];
 const SEEK_STEP_SECONDS: f64 = 5.0;
 /// Pointer idle before fullscreen collapses the bottom bar, and how often that
 /// idle is checked. One repeating source beats re-arming a timer per motion.
-const IDLE_HIDE: Duration = Duration::from_secs(2);
+const IDLE_HIDE: Duration = Duration::from_millis(1400);
 const IDLE_TICK: Duration = Duration::from_millis(250);
 type VideoDimensionsHandler = Rc<dyn Fn(u32, u32)>;
 
@@ -66,9 +66,16 @@ struct Inner {
     next_marker_button: gtk4::Button,
     reveal_button: gtk4::Button,
 
-    /// Collapsing the control row in fullscreen gives the video the whole
-    /// surface, which is what closes the letterbox bars.
-    bottom_bar: gtk4::Revealer,
+    /// The control row. Windowed it sits below the video; fullscreen moves it
+    /// onto `frame` as an overlay, so the video always fills the screen and
+    /// showing or hiding the controls never resizes it. Hiding is a CSS slide
+    /// and fade (`wr-controls-hidden`), so it moves pixels, not layout.
+    bottom_bar: gtk4::Box,
+    /// Tracks the pointer over the bar and its popovers, which keep it shown.
+    bar_hover: gtk4::EventControllerMotion,
+    controls_hidden: Cell<bool>,
+    widget: gtk4::Box,
+    frame: gtk4::Overlay,
     /// Bumped on every fullscreen change; only the newest idle tick runs.
     fullscreen_generation: Cell<u64>,
     /// The window was maximized when fullscreen started. Windows restores a
@@ -250,15 +257,17 @@ impl Player {
             controls.append(widget);
         }
 
-        let bottom_bar = gtk4::Revealer::new();
-        bottom_bar.set_child(Some(&controls));
-        bottom_bar.set_transition_type(gtk4::RevealerTransitionType::SlideUp);
-        bottom_bar.set_transition_duration(250);
-        bottom_bar.set_reveal_child(true);
+        let bottom_bar = controls;
+        let bar_hover = gtk4::EventControllerMotion::new();
+        bottom_bar.add_controller(bar_hover.clone());
+
+        let frame = gtk4::Overlay::new();
+        frame.set_child(Some(&stack));
+        frame.set_vexpand(true);
 
         let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         widget.add_css_class("player-area");
-        widget.append(&stack);
+        widget.append(&frame);
         widget.append(&bottom_bar);
 
         let inner = Rc::new(Inner {
@@ -285,6 +294,10 @@ impl Player {
             meter,
             reveal_button,
             bottom_bar,
+            bar_hover,
+            controls_hidden: Cell::new(false),
+            widget: widget.clone(),
+            frame,
             fullscreen_generation: Cell::new(0),
             maximized_before_fullscreen: Cell::new(false),
             last_motion: Cell::new(Instant::now()),
@@ -1208,6 +1221,7 @@ impl Inner {
 
     fn set_fullscreen(self: &Rc<Self>, fullscreen: bool) {
         self.last_motion.set(Instant::now());
+        self.dock_bottom_bar(!fullscreen);
         self.reveal_bottom_bar();
         // A quick off/on toggle must not leave the previous tick running.
         let generation = self.fullscreen_generation.get().wrapping_add(1);
@@ -1227,17 +1241,39 @@ impl Inner {
                 return gtk4::glib::ControlFlow::Break;
             }
             if this.last_motion.get().elapsed() >= IDLE_HIDE {
-                this.bottom_bar.set_reveal_child(false);
-                this.set_pointer_hidden(true);
+                this.hide_bottom_bar();
             }
             gtk4::glib::ControlFlow::Continue
         });
     }
 
+    /// Docked, the bar takes its own row under the video; undocked, it floats
+    /// over the bottom of the video.
+    fn dock_bottom_bar(&self, docked: bool) {
+        let bar = &self.bottom_bar;
+        let is_docked = bar.parent().as_ref() == Some(self.widget.upcast_ref());
+        if docked == is_docked {
+            return;
+        }
+        // The slide transition lives on `wr-overlay-controls`, so dropping
+        // that class before the bar is shown again makes docking instant.
+        if docked {
+            self.frame.remove_overlay(bar);
+            bar.set_valign(gtk4::Align::Fill);
+            bar.remove_css_class("wr-overlay-controls");
+            self.widget.append(bar);
+        } else {
+            self.widget.remove(bar);
+            bar.set_valign(gtk4::Align::End);
+            bar.add_css_class("wr-overlay-controls");
+            self.frame.add_overlay(bar);
+        }
+    }
+
     fn wake_controls(&self, x: f64, y: f64) {
-        // Collapsing the bar relayouts everything under a pointer that never
-        // moved, and GTK re-sends motion at that same position to re-resolve
-        // hover. Treating that as activity makes the collapse undo itself.
+        // Hiding the bar changes what is under a pointer that never moved, and
+        // GTK re-sends motion at that same position to re-resolve hover.
+        // Treating that as activity makes the hide undo itself.
         if self.last_pointer.replace((x, y)) == (x, y) {
             return;
         }
@@ -1246,10 +1282,45 @@ impl Inner {
     }
 
     fn reveal_bottom_bar(&self) {
-        if !self.bottom_bar.reveals_child() {
-            self.bottom_bar.set_reveal_child(true);
+        if self.controls_hidden.replace(false) {
+            self.bottom_bar.remove_css_class("wr-controls-hidden");
+            self.bottom_bar.set_can_target(true);
+            self.bottom_bar.set_can_focus(true);
             self.set_pointer_hidden(false);
         }
+    }
+
+    /// Idle hide. A pointer resting on the bar, or one of its menus open,
+    /// keeps it up, and restarts the idle wait so closing the menu does not
+    /// hide the bar at once.
+    fn hide_bottom_bar(&self) {
+        if self.controls_hidden.get() {
+            return;
+        }
+        let window = self.stack.root().and_downcast::<gtk4::Window>();
+        let menu_open = self.marker_button.is_active()
+            || window
+                .as_ref()
+                .and_then(gtk4::prelude::GtkWindowExt::focus)
+                .and_then(|focus| focus.ancestor(gtk4::Popover::static_type()))
+                .is_some_and(|popover| popover.is_ancestor(&self.bottom_bar));
+        if menu_open || self.bar_hover.contains_pointer() {
+            self.last_motion.set(Instant::now());
+            return;
+        }
+        self.controls_hidden.set(true);
+        self.bottom_bar.add_css_class("wr-controls-hidden");
+        // Invisible controls must not take clicks meant for the video, nor
+        // keys: Enter or the arrows would work a button no one can see.
+        self.bottom_bar.set_can_target(false);
+        self.bottom_bar.set_can_focus(false);
+        if let Some(window) = &window
+            && gtk4::prelude::GtkWindowExt::focus(window)
+                .is_some_and(|focus| focus.is_ancestor(&self.bottom_bar))
+        {
+            gtk4::prelude::GtkWindowExt::set_focus(window, None::<&gtk4::Widget>);
+        }
+        self.set_pointer_hidden(true);
     }
 
     fn set_pointer_hidden(&self, hidden: bool) {
