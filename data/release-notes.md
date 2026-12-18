@@ -4,6 +4,9 @@ Commit subjects per release, written by `scripts/generate-release-notes.sh` and
 compiled into the binary: the "What's new" dialog reads the section matching the
 running version. Only `## <version>` headings and `- ` lines are parsed.
 
+## 1.0.23
+- Draw the whole window on a monitor larger than the primary on Windows
+
 ## 1.0.22
 - Float the fullscreen controls over the video
 - Show library search suggestions when the search box has focus
