@@ -24,6 +24,11 @@
 //! margin: resizing grabs the visible edge instead. Shadows and rounded
 //! corners, which would show as black, are styled away, and popovers lose
 //! their arrow, whose strip beside the arrow would show black too.
+//!
+//! That GL renderer draws into a hidden helper window, which GTK creates at the
+//! top-left corner of the primary monitor and then only resizes. What lies off
+//! every monitor is not drawn, so a window filling a larger second monitor
+//! would be cut off: the helper is kept on the window's own monitor.
 
 use std::cell::{Cell, RefCell};
 
@@ -33,7 +38,7 @@ use libadwaita as adw;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    SetWindowRgn,
+    MonitorFromWindow, SetWindowRgn,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, KEYEVENTF_KEYUP, VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT,
@@ -41,13 +46,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetWindowRect, HHOOK, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed,
-    KBDLLHOOKSTRUCT, PostMessageW, SC_KEYMENU, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-    WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_ENTERSIZEMOVE,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_WINDOWPOSCHANGED,
+    CallNextHookEx, FindWindowExW, GW_OWNER, GetCursorPos, GetWindow, GetWindowRect, HHOOK,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IsIconic, IsZoomed, KBDLLHOOKSTRUCT, PostMessageW, SC_KEYMENU, SW_RESTORE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
+    WM_ACTIVATE, WM_APP, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVING,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_WINDOWPOSCHANGED,
 };
 
 const MIN_FONT_POINTS: i32 = 11;
@@ -226,6 +232,67 @@ unsafe fn clip_to_content(hwnd: HWND) {
     }
 }
 
+/// Takes the window GTK's GL renderer draws into along to the monitor the
+/// main window is on.
+fn move_gl_helper(hwnd: HWND) {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut current = frame;
+    // SAFETY: out-parameters of the stated size, and moving a window of this
+    // thread.
+    unsafe {
+        let mut helper = std::ptr::null_mut();
+        loop {
+            let class = windows_sys::w!("GdkWin32GL");
+            helper = FindWindowExW(std::ptr::null_mut(), helper, class, std::ptr::null());
+            if helper.is_null() {
+                return;
+            }
+            // Popovers have their own.
+            if GetWindow(helper, GW_OWNER) == hwnd {
+                break;
+            }
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if IsIconic(hwnd) != 0
+            || GetWindowRect(hwnd, &mut frame) == 0
+            || GetWindowRect(helper, &mut current) == 0
+            || GetMonitorInfoW(monitor, &mut info) == 0
+        {
+            return;
+        }
+        // Not simply at the window's own position: GTK does not redraw what
+        // comes back from past a screen edge. Only a window larger than the
+        // monitor has to match it, to cover the monitor with the right part.
+        let place = |start: i32, end: i32, monitor_start: i32, monitor_end: i32| {
+            let overhang = ((end - start) - (monitor_end - monitor_start)).max(0);
+            start.clamp(monitor_start - overhang, monitor_start)
+        };
+        let area = info.rcMonitor;
+        let x = place(frame.left, frame.right, area.left, area.right);
+        let y = place(frame.top, frame.bottom, area.top, area.bottom);
+        if (x, y) != (current.left, current.top) {
+            SetWindowPos(
+                helper,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Resize grips just inside the visible edges.
 fn edge_hit(hwnd: HWND, point: POINT) -> Option<u32> {
     let margin = margin(hwnd);
@@ -338,6 +405,8 @@ unsafe extern "system" fn subclass_proc(
                 hit
             }
             WM_WINDOWPOSCHANGED => {
+                // First, since GTK may draw the new size right away.
+                move_gl_helper(hwnd);
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 clip_to_content(hwnd);
                 result

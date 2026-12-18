@@ -7,6 +7,12 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## Unreleased
+
+### Fixed
+- Windows: the window is no longer cut off when it fills a second monitor
+  that is larger than the primary one, such as an ultrawide.
+
 ## 1.0.22 - 2026-12-10
 
 ### Changed
