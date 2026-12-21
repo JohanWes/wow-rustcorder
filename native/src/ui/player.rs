@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use libadwaita as adw;
+use serde::{Deserialize, Serialize};
 
 use warcraft_rustcorder::coordinator::{AppSnapshot, ClipRange, Command};
 use warcraft_rustcorder::domain::{
@@ -35,6 +36,23 @@ const SEEK_STEP_SECONDS: f64 = 5.0;
 const IDLE_HIDE: Duration = Duration::from_millis(1400);
 const IDLE_TICK: Duration = Duration::from_millis(250);
 type VideoDimensionsHandler = Rc<dyn Fn(u32, u32)>;
+
+/// What a restart in the tray carries over to the new process.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlaybackState {
+    recording: Option<RecordingId>,
+    position_seconds: f64,
+    volume: f64,
+    muted: bool,
+    speed_index: usize,
+    meter: bool,
+}
+
+impl PlaybackState {
+    pub fn recording(&self) -> Option<&RecordingId> {
+        self.recording.as_ref()
+    }
+}
 
 pub struct Player {
     pub widget: gtk4::Box,
@@ -102,6 +120,8 @@ struct Inner {
     povs: RefCell<Vec<multipov::Pov>>,
     active_id: RefCell<Option<RecordingId>>,
     preferred_player: RefCell<Option<String>>,
+    /// What to continue with once the player is shown after a restart.
+    resume: RefCell<Option<PlaybackState>>,
     /// The newest selection made while the player was not on screen.
     deferred_selection: RefCell<Option<Selection>>,
 
@@ -316,6 +336,7 @@ impl Player {
             povs: RefCell::new(Vec::new()),
             active_id: RefCell::new(None),
             preferred_player: RefCell::new(None),
+            resume: RefCell::new(None),
             deferred_selection: RefCell::new(None),
             media_usable: Cell::new(false),
             playing: Cell::new(false),
@@ -391,11 +412,24 @@ impl Player {
         // Selections made while hidden load once the player is shown.
         {
             let this = Rc::clone(&inner);
-            inner.stack.connect_map(move |_| {
-                let deferred = this.deferred_selection.take();
-                if let Some(selection) = deferred {
-                    this.set_selection(Some(&selection));
+            inner.stack.connect_map(move |stack| {
+                if this.deferred_selection.borrow().is_none() {
+                    return;
                 }
+                // Starting the player takes longer than drawing the window,
+                // so the first frame goes out before it.
+                let this = Rc::clone(&this);
+                let painted = Cell::new(false);
+                stack.add_tick_callback(move |_, _| {
+                    if !painted.replace(true) {
+                        return gtk4::glib::ControlFlow::Continue;
+                    }
+                    let deferred = this.deferred_selection.take();
+                    if let Some(selection) = deferred {
+                        this.set_selection(Some(&selection));
+                    }
+                    gtk4::glib::ControlFlow::Break
+                });
             });
         }
         // The drag position is pixel margins: any relayout (window resize,
@@ -482,6 +516,43 @@ impl Player {
         if self.inner.playing.get() {
             self.inner.toggle_playing();
         }
+    }
+
+    /// Whether a recording was played: its decoder and most of the memory
+    /// stay until the process ends.
+    pub fn has_backend(&self) -> bool {
+        self.inner.backend().is_some()
+    }
+
+    pub fn in_clip_mode(&self) -> bool {
+        self.inner.clip_mode.get()
+    }
+
+    pub fn playback_state(&self) -> PlaybackState {
+        let inner = &self.inner;
+        PlaybackState {
+            recording: inner.active_id.borrow().clone(),
+            // Playback that reached the end starts over.
+            position_seconds: if inner.ended.get() {
+                0.0
+            } else {
+                inner.position_seconds.get()
+            },
+            volume: inner.volume_scale.value(),
+            muted: inner.muted.get(),
+            speed_index: inner.speed_index.get(),
+            meter: inner.meter_button.is_active(),
+        }
+    }
+
+    /// Take over the state of the process before a restart. The recording
+    /// itself loads, paused, when its row is selected and the player shown.
+    pub fn resume(&self, state: PlaybackState) {
+        let inner = &self.inner;
+        inner.volume_scale.set_value(state.volume);
+        inner.set_muted(state.muted);
+        inner.set_speed(state.speed_index.min(SPEEDS.len() - 1));
+        inner.resume.replace(Some(state));
     }
 
     /// Table selection changed. `None` shows the placeholder.
@@ -619,7 +690,7 @@ impl Inner {
             let pov = this.povs.borrow().get(index).cloned();
             if let Some(pov) = pov {
                 *this.preferred_player.borrow_mut() = pov.player.clone();
-                this.load_pov(&pov.id, true);
+                this.load_pov(&pov.id, true, true);
             }
         });
     }
@@ -637,8 +708,13 @@ impl Inner {
         // be shown, which also keeps Clapper unloaded until then.
         if !self.stack.is_mapped() {
             *self.deferred_selection.borrow_mut() = Some(selection.clone());
+            if self.resume.borrow().is_some() {
+                // Black until the video is back, not "No recording selected".
+                self.stack.set_visible_child_name("video");
+            }
             return;
         }
+        self.deferred_selection.take();
         let povs = {
             let entries = self.entries.borrow();
             let resolved: Vec<&LibraryEntry> = selection
@@ -672,16 +748,29 @@ impl Inner {
             .map(|pov| pov.id.clone())
             .unwrap_or_else(|| selection.id.clone());
 
+        // Continue the recording that was loaded before a restart.
+        if let Some(state) = self.resume.take()
+            && let Some(id) = state.recording
+            && selection.viewpoints.contains(&id)
+        {
+            *self.povs.borrow_mut() = povs;
+            self.meter_button.set_active(state.meter);
+            self.position_seconds.set(state.position_seconds);
+            self.load_pov(&id, true, false);
+            self.rebuild_pov_selector();
+            return;
+        }
+
         // New activity: stop, leave clip mode, and seek to zero.
         *self.povs.borrow_mut() = povs;
         self.position_seconds.set(0.0);
-        self.load_pov(&chosen, false);
+        self.load_pov(&chosen, false, true);
         self.rebuild_pov_selector();
     }
 
     /// Load one POV. `retain_position` keeps the current progress
     /// (same-activity POV switch); otherwise playback starts at zero.
-    fn load_pov(self: &Rc<Self>, id: &RecordingId, retain_position: bool) {
+    fn load_pov(self: &Rc<Self>, id: &RecordingId, retain_position: bool, play: bool) {
         let entries = self.entries.borrow();
         let Some(entry) = entries.iter().find(|entry| &entry.id == id) else {
             return;
@@ -747,9 +836,14 @@ impl Inner {
         backend.set_volume(self.volume_scale.value());
         backend.set_muted(self.muted.get());
         self.set_media_usable(true, is_clip);
-        // Every load follows a pick by the user, so it plays.
-        backend.play();
-        self.set_playing(true);
+        // A load that follows a pick by the user plays; only a restart in the
+        // tray brings a recording back paused.
+        if play {
+            backend.play();
+        } else {
+            backend.pause();
+        }
+        self.set_playing(play);
         if retain_position {
             let position = self.position_seconds.get();
             self.request_seek(position, SeekMode::Settle);

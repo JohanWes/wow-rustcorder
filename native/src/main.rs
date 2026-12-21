@@ -105,8 +105,24 @@ fn main() {
     // An in-app update installs now that the recorder has stopped.
     #[cfg(windows)]
     ui::windows_update::run_pending_installer();
+    #[cfg(unix)]
+    if let Some(state) = ui::restart_state() {
+        use std::os::unix::process::CommandExt;
+        let error = std::env::current_exe()
+            .map(|exe| {
+                std::process::Command::new(exe)
+                    .args([IN_TRAY, &state])
+                    .exec()
+            })
+            .unwrap_or_else(|error| error);
+        tracing::error!(%error, "cannot restart in the tray");
+    }
     std::process::exit(code);
 }
+
+/// The app passes this to itself, followed by a `PlaybackState`, when it
+/// restarts in the tray (`Shell::restart_due`).
+const IN_TRAY: &str = "--in-tray";
 
 /// The shell options that come from outside the GTK loop: paths the shell
 /// launches but never reads, plus the initial interface flags read once
@@ -120,6 +136,10 @@ fn shell_options(setup: &coordinator::Setup, config: Option<&Config>) -> ui::She
         // update, which the user just watched: show the window.
         start_minimized: config.interface.start_minimized
             && !std::env::args().any(|arg| arg == "--updated"),
+        resume: std::env::args()
+            .skip_while(|arg| arg != IN_TRAY)
+            .nth(1)
+            .and_then(|state| serde_json::from_str(&state).ok()),
         close_to_tray: config.interface.close_to_tray,
         minimize_to_tray: config.interface.minimize_to_tray,
         theme: config.interface.theme,

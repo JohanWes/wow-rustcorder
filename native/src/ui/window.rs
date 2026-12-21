@@ -8,13 +8,14 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use warcraft_rustcorder::coordinator::{AppSnapshot, Command, CoordinatorHandle};
-use warcraft_rustcorder::domain::{Category, LibraryEntry, RecoveryAction};
+use warcraft_rustcorder::domain::{Category, LibraryEntry, RecordingId, RecoveryAction};
 
 use warcraft_rustcorder::domain::RecorderStatus;
 
@@ -23,7 +24,7 @@ use super::library_view::LibraryView;
 use super::operational_actions::{
     ManualBar, present_release_notes, present_test_dialog, present_update_dialog, release_notes,
 };
-use super::player::Player;
+use super::player::{PlaybackState, Player};
 use super::settings::Settings;
 use super::sidebar::Sidebar;
 use super::status::{recovery_label, shell_action};
@@ -32,6 +33,13 @@ use super::{ActionSink, LayoutStore, ShellAction, category_label, install_action
 
 /// Starting divider position when nothing is stored and nothing is playing.
 const DEFAULT_PLAYER_SPLIT: i32 = 400;
+
+/// How long the window stays hidden before the app restarts to free the
+/// player's memory, so that closing and reopening it is not a restart.
+const RESTART_DELAY: Duration = Duration::from_secs(30);
+
+/// Holds the application open while its window is hidden, and since when.
+type HoldGuard = Rc<RefCell<Option<(gtk4::gio::ApplicationHoldGuard, Instant)>>>;
 
 /// The content pane as rendered from one snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,7 +186,9 @@ pub struct Shell {
     /// The "Start with system" value last handed to the OS.
     start_with_system: Cell<Option<bool>>,
     tray_available: Rc<Cell<bool>>,
-    hold_guard: Rc<RefCell<Option<gtk4::gio::ApplicationHoldGuard>>>,
+    hold_guard: HoldGuard,
+    /// The recording to select once the library is filled.
+    resume_recording: RefCell<Option<RecordingId>>,
     sink: ActionSink,
     /// One release-notes dialog per process, on the same terms.
     release_notes_shown: Cell<bool>,
@@ -462,6 +472,7 @@ impl Shell {
             start_with_system: Cell::new(None),
             tray_available,
             hold_guard: Rc::new(RefCell::new(None)),
+            resume_recording: RefCell::new(None),
             sink,
             release_notes_shown: Cell::new(false),
         };
@@ -489,6 +500,34 @@ impl Shell {
     /// coordinator and screen capture keep running.
     pub fn hide_to_tray(&self) {
         hide_and_hold(&self.window, &self.hold_guard, &self.player);
+    }
+
+    /// Whether to restart in the tray, and with what. A played recording
+    /// leaves some 150 MB of memory and 400 MB of video memory with GTK,
+    /// GStreamer and the driver, which only the end of the process returns
+    /// (`docs/perf-handoff.md`). Never while WoW runs: that would interrupt
+    /// the replay buffer.
+    pub fn restart_due(&self) -> Option<PlaybackState> {
+        let hidden = self.hold_guard.borrow().as_ref()?.1.elapsed() >= RESTART_DELAY;
+        let latest = self.latest_snapshot.borrow();
+        let snapshot = latest.as_ref()?;
+        let idle = snapshot.status == RecorderStatus::WaitingForWow
+            && snapshot.config.capture.capture_target_token.is_some()
+            && snapshot.problems.is_empty()
+            && snapshot.work.is_none()
+            && snapshot.queued_jobs == 0
+            && self.settings.borrow().is_none()
+            && !self.player.in_clip_mode();
+        (hidden && idle && self.player.has_backend()).then(|| self.player.playback_state())
+    }
+
+    /// Continue hidden where the process before the restart was. Realizing
+    /// the window ahead of time halves the time it takes to open.
+    pub fn resume(&self, state: PlaybackState) {
+        self.resume_recording.replace(state.recording().cloned());
+        self.player.resume(state);
+        let window = self.window.clone();
+        gtk4::glib::idle_add_local_once(move || WidgetExt::realize(&window));
     }
 
     pub fn set_tray_available(&self, available: bool) {
@@ -532,6 +571,9 @@ impl Shell {
         // by the library rebuild resolve against current entries.
         self.player.apply_snapshot(snapshot);
         self.library.apply(snapshot, &library);
+        if let Some(id) = self.resume_recording.take() {
+            self.library.select(&id);
+        }
         self.manual_bar.apply(snapshot, &library.category);
         self.notice_new_clips(snapshot, &library);
 
@@ -682,16 +724,16 @@ fn trim_heap() {
     }
 }
 
-fn hide_and_hold(
-    window: &adw::ApplicationWindow,
-    hold_guard: &Rc<RefCell<Option<gtk4::gio::ApplicationHoldGuard>>>,
-    player: &Player,
-) {
+fn hide_and_hold(window: &adw::ApplicationWindow, hold_guard: &HoldGuard, player: &Player) {
     player.pause();
     window.set_visible(false);
     let mut guard = hold_guard.borrow_mut();
     if guard.is_none() {
-        *guard = Some(window.application().expect("shell application").hold());
+        let hold = window.application().expect("shell application").hold();
+        *guard = Some((hold, Instant::now()));
+        if cfg!(unix) && player.has_backend() {
+            gtk4::glib::timeout_add_local_once(RESTART_DELAY, super::run_pump);
+        }
     }
 }
 

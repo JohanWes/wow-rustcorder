@@ -54,6 +54,7 @@ use warcraft_rustcorder::config::LayoutSettings;
 use warcraft_rustcorder::coordinator::{Command, CoordinatorHandle};
 use warcraft_rustcorder::domain::{Category, Theme};
 
+use player::PlaybackState;
 use tray_backend::{TrayBackend, TrayEvent};
 
 /// Everything `run` needs that is not the coordinator or the tray.
@@ -65,6 +66,9 @@ pub struct ShellOptions {
     /// Initial interface flags read before the GTK loop starts; live values
     /// arrive with the first snapshot.
     pub start_minimized: bool,
+    /// Set when the app restarted itself in the tray: start there, whatever
+    /// the settings say, and pick up where the old process was.
+    pub resume: Option<PlaybackState>,
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
     pub theme: Theme,
@@ -92,6 +96,9 @@ thread_local! {
     static PUMP: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     /// Set by `request_quit`; the pump treats it like the tray's Quit.
     static QUIT_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    /// Set when the app restarts itself in the tray, read by `main` after the
+    /// loop: the playback state for the new process.
+    static RESTART_STATE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Run the shell's drain on the main thread. Safe to call from any thread and
@@ -116,6 +123,11 @@ pub fn wake_shell(pending: &Arc<AtomicBool>) {
 pub fn request_quit() {
     QUIT_REQUESTED.set(true);
     run_pump();
+}
+
+#[cfg(unix)]
+pub fn restart_state() -> Option<String> {
+    RESTART_STATE.take()
 }
 
 fn run_pump() {
@@ -431,6 +443,7 @@ pub fn run(
         let data_dir = options.data_dir.clone();
         let config_dir = options.config_dir.clone();
         let start_minimized = options.start_minimized;
+        let resume = RefCell::new(options.resume.clone());
         let close_to_tray = options.close_to_tray;
         let minimize_to_tray = options.minimize_to_tray;
         let theme = options.theme;
@@ -462,8 +475,12 @@ pub fn run(
             let watcher_available = activate_tray
                 .as_ref()
                 .is_some_and(|tray| tray.is_available());
-            if first_activation && watcher_available && start_minimized {
+            let resume = resume.take();
+            if first_activation && watcher_available && (start_minimized || resume.is_some()) {
                 built.hide_to_tray();
+                if let Some(state) = resume {
+                    built.resume(state);
+                }
             } else {
                 built.present();
             }
@@ -517,6 +534,23 @@ pub fn run(
                     }
                 }
             }
+            if cfg!(unix)
+                && !quit_requested
+                && let Some(state) = shell
+                    .borrow()
+                    .as_ref()
+                    .and_then(|shell| shell.restart_due())
+            {
+                match serde_json::to_string(&state) {
+                    Ok(state) => {
+                        tracing::info!("restarting in the tray to free the player's memory");
+                        RESTART_STATE.set(Some(state));
+                        QUIT_REQUESTED.set(true);
+                        shutdown_sent.set(coordinator.borrow().send(Command::Shutdown));
+                    }
+                    Err(error) => tracing::warn!(%error, "playback state not saved"),
+                }
+            }
             // A missing tray service is itself an availability the widgets
             // need, so this reads `false` rather than skipping the fan-out.
             // The cache is only committed once the widgets actually have it:
@@ -537,7 +571,38 @@ pub fn run(
         PUMP.with(|slot| *slot.borrow_mut() = Some(pump));
     }
 
-    application.run_with_args(&[env!("CARGO_PKG_NAME")]).into()
+    #[cfg(unix)]
+    let id = application.application_id();
+    let code = application.run_with_args(&[env!("CARGO_PKG_NAME")]).into();
+    #[cfg(unix)]
+    if RESTART_STATE.with_borrow(Option::is_some)
+        && let Some(id) = id
+        && let Err(error) = release_name(&id)
+    {
+        tracing::warn!(%error, "application name not released");
+    }
+    code
+}
+
+/// The restarted process registers the same name. Wait until the bus has taken
+/// it back, or the new process could take this one for a running instance and
+/// exit. The application is unregistered by now, so this goes through GIO's
+/// shared connection, which is the one it used.
+#[cfg(unix)]
+fn release_name(id: &str) -> Result<(), gtk4::glib::Error> {
+    let cancellable = None::<&gtk4::gio::Cancellable>;
+    gtk4::gio::bus_get_sync(gtk4::gio::BusType::Session, cancellable)?.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ReleaseName",
+        Some(&(id,).to_variant()),
+        None,
+        gtk4::gio::DBusCallFlags::NONE,
+        1_000,
+        cancellable,
+    )?;
+    Ok(())
 }
 
 fn simple_action(application: &adw::Application, name: &str, activate: impl Fn() + 'static) {

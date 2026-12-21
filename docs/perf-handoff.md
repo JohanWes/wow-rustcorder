@@ -2,7 +2,7 @@
 
 What has been measured, what shipped because of it, what is still open and
 what was tried and dropped, so nobody repeats an experiment. Last updated
-2026-11-30 (after v1.0.20) on the 9800X3D / RX 9070 machine, Mesa 26.2, with
+2026-12-21 (after v1.0.25) on the 9800X3D / RX 9070 machine, Mesa 26.2, with
 3440x1440 60 fps AV1 recordings at 20 Mbps.
 
 Keep AGENTS.md's rule in mind: if the first measurement shows a small win,
@@ -18,6 +18,7 @@ Linux, window on a 1920x1080 headless sway output, warm shader cache:
 | Window open, nothing loaded | 120-150 MB | 70 MiB | 0% |
 | Playing a recording | 210-250 MB | 360-470 MiB | 4-6% |
 | Closed to the tray after playing | 190-230 MB | as while playing | 0% |
+| The same, after the restart (30 s later, Linux) | 111-115 MB | 12 MiB | 0% |
 
 The higher idle figure is a host build, the lower one the Flatpak.
 
@@ -63,10 +64,21 @@ Elsewhere:
   glibc kept about 60 MB of the freed memory for the rest of the session:
   214 MB idle without the trim, 156 MB with it; 291 MB against 229 MB in the
   tray after playing. With a warm cache it changes nothing.
+- **The app restarts itself in the tray** (Linux) 30 s after its window is
+  closed, if a recording was played and WoW is not running: open item 1 below
+  shows that only the end of the process returns the player's memory. The new
+  process builds its window ahead of time, so opening it takes 43-47 ms to the
+  first frame, against 8-29 ms for the old hidden window and about 100 ms
+  without that step (which would leave 62 MB and no video memory). The
+  recording is back, paused at its position, about 150 ms later. Search text,
+  filters and the meter's place are lost.
 
 ## Open
 
 ### 1. The player keeps memory after unloading
+
+The restart in the tray (see Shipped) works around this on Linux. It still
+holds with the window open, while WoW runs, and on Windows.
 
 Unloading a recording stops Clapper's pipeline but keeps it; closing to the
 tray with one loaded only pauses it. Host build, same session:

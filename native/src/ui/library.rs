@@ -659,6 +659,22 @@ impl Library {
         Self { widget, inner }
     }
 
+    /// Select the row that holds this recording, if the table shows it.
+    pub fn select(&self, id: &RecordingId) {
+        let selection = &self.inner.selection;
+        let row = (0..selection.n_items()).find(|index| {
+            selection.item(*index).is_some_and(|item| {
+                let row = row_of(&item);
+                &row.id == id || row.correlated_ids.contains(id)
+            })
+        });
+        if let Some(row) = row {
+            self.inner
+                .column_view
+                .scroll_to(row, None, gtk4::ListScrollFlags::SELECT, None);
+        }
+    }
+
     /// Rebuild from the authoritative snapshot. Cheap when nothing relevant
     /// changed: unchanged rows keep their objects, and an unchanged table
     /// skips the store update.
