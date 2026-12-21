@@ -7,6 +7,30 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## 1.0.26 - 2026-12-21
+
+### Added
+- Linux: 30 seconds after the window is closed to the tray, and only while
+  WoW is not running, the app restarts itself there if a recording was
+  played. That frees about 100 MB of memory and 400 MB of video memory. The
+  recording is back, paused where it was, when the window is opened again;
+  search text and filters are not.
+
+### Changed
+- Downloads are smaller: the damage meter's spell icons take 4 MB less.
+- Switching between categories is faster, and a recording's damage meter is
+  only read when the meter is shown.
+- Recordings shorter than the minimum duration are deleted instead of moved
+  to the Recovery folder.
+
+### Fixed
+- Windows: the window no longer freezes when the first recording is opened
+  after an install or update.
+- Pulls that WoW logs as ended the moment they start no longer start a
+  recording.
+- Saving Settings no longer brings back the previous capture screen when a
+  new one was picked while Settings was open.
+
 ## 1.0.25 - 2026-12-21
 
 ### Added

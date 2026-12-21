@@ -37,6 +37,21 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.26" date="2026-12-21">
+      <description>
+        <p>
+          After a recording was played and the window closed to the tray, the
+          app restarts itself there while WoW is not running, which frees
+          about 100 MB of memory and 400 MB of video memory. Downloads are
+          smaller and switching between categories is faster.
+        </p>
+        <p>
+          Recordings shorter than the minimum duration are deleted instead of
+          moved to the Recovery folder. Windows: the window no longer freezes
+          when the first recording is opened after an update.
+        </p>
+      </description>
+    </release>
     <release version="1.0.25" date="2026-12-21">
       <description>
         <p>

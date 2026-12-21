@@ -4,6 +4,14 @@ Commit subjects per release, written by `scripts/generate-release-notes.sh` and
 compiled into the binary: the "What's new" dialog reads the section matching the
 running version. Only `## <version>` headings and `- ` lines are parsed.
 
+## 1.0.26
+- Pack the damage meter's spell icons into sheets for a smaller download
+- Skip pulls that end as they start and delete recordings too short to keep
+- Keep a newly picked capture screen when Settings is saved afterwards
+- Switch categories faster and read the damage meter only when it is shown
+- Restart in the tray after playback to give back memory on Linux
+- Fix the window freezing at the first recording opened after a Windows update
+
 ## 1.0.25
 - Add a Retail/Classic/Forever game switcher to the library sidebar
 
