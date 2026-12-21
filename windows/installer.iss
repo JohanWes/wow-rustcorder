@@ -60,6 +60,8 @@ Type: filesandordirs; Name: "{app}\share\licenses"
 #else
 Type: filesandordirs; Name: "{app}\share"
 #endif
+; GStreamer's plugin cache: without it the app rescans in the background.
+Type: files; Name: "{localappdata}\io.github.JohanWes.WarcraftRustcorder\gstreamer-registry-*.bin"
 
 [UninstallDelete]
 ; GStreamer's plugin cache. Settings, logs and recordings stay.

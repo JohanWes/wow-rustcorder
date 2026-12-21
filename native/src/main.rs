@@ -2,7 +2,8 @@
 
 //! Process entry point. `main` starts the coordinator and the tray service,
 //! runs the GTK shell, then joins both top-level handles after the
-//! application loop returns. No child or thread is detached.
+//! application loop returns. No thread is detached, and no child but Windows'
+//! short plugin scan.
 
 // No console window behind the GUI on Windows; logs go to app.log.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -32,6 +33,10 @@ fn main() {
     {
         enable_gpu_rendering();
         isolate_gstreamer();
+        if std::env::args().any(|arg| arg == SCAN_PLUGINS) {
+            let _ = gstreamer::init();
+            return;
+        }
     }
     #[cfg(target_os = "linux")]
     render_with_opengl();
@@ -63,7 +68,10 @@ fn main() {
     init_logging(&setup.data_dir);
     log_panics();
     #[cfg(windows)]
-    ui::forward_glib_warnings();
+    {
+        ui::forward_glib_warnings();
+        scan_plugins_ahead();
+    }
     // Loaded once: the shell reads its startup flags, the coordinator the rest.
     let config = Config::load(&setup.config_path);
     let options = shell_options(&setup, config.as_ref().ok());
@@ -227,6 +235,35 @@ fn isolate_gstreamer() {
         std::env::set_var("GST_REGISTRY_1_0", registry);
         std::env::set_var("GST_PLUGIN_SCANNER_1_0", scanner);
         std::env::set_var("CLAPPER_SINK_IMPORTER_PATH", importers);
+    }
+}
+
+/// The app passes this to a child that only fills GStreamer's registry.
+#[cfg(windows)]
+const SCAN_PLUGINS: &str = "--scan-plugins";
+
+/// GStreamer scans every plugin on first use after an install or update. That
+/// takes seconds, and would freeze the window when the first recording is
+/// opened, so a background process does it as soon as the app starts. The
+/// installer deletes the old registry.
+#[cfg(windows)]
+fn scan_plugins_ahead() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+    let Some(registry) = std::env::var_os("GST_REGISTRY_1_0").map(PathBuf::from) else {
+        return;
+    };
+    if registry.exists() {
+        return;
+    }
+    let scan = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg(SCAN_PLUGINS)
+            .creation_flags(BELOW_NORMAL_PRIORITY_CLASS)
+            .spawn()
+    });
+    if let Err(error) = scan {
+        tracing::warn!(%error, "plugins not scanned ahead");
     }
 }
 

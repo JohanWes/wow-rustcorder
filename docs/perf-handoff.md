@@ -72,6 +72,11 @@ Elsewhere:
   without that step (which would leave 62 MB and no video memory). The
   recording is back, paused at its position, about 150 ms later. Search text,
   filters and the meter's place are lost.
+- **GStreamer's plugins scanned in the background on Windows** when the app
+  starts after an install or update. The scan used to run on the GTK thread
+  when the first recording was opened and froze the window: 52 s for v1.0.25 on
+  its first run in the test VM (virus scanner on), 3 s once Windows had seen
+  the files. The first recording now opens in about 1 s.
 
 ## Open
 
