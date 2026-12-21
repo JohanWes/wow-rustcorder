@@ -37,6 +37,20 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.24" date="2026-12-21">
+      <description>
+        <p>
+          WoW Forever support, and every raid and dungeon boss pull in
+          Classic, Era and Forever recorded on its own, with dungeon bosses
+          in a new Dungeons (Classic) category. Era battlegrounds and arenas
+          are recorded too.
+        </p>
+        <p>
+          Several WoW clients can now log into the same folder without
+          older fights being replayed or two characters' fights mixing.
+        </p>
+      </description>
+    </release>
     <release version="1.0.23" date="2026-12-18">
       <description>
         <p>

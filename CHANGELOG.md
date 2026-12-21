@@ -7,6 +7,23 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## 1.0.24 - 2026-12-21
+
+### Added
+- WoW Forever: set its Logs folder in Settings to record raid bosses, every
+  dungeon boss pull and battlegrounds. Players show as "First Second".
+- Classic, Era and Forever record every raid and dungeon boss pull on its
+  own. Dungeon bosses go to a new Dungeons (Classic) category, shown once
+  one of those Logs folders is set, with a minimum duration setting.
+- Era battlegrounds and arenas are recorded.
+
+### Fixed
+- Several WoW clients logging into one folder (multiboxing) no longer replay
+  older fights from a client's earlier log file or mix two characters'
+  fights into one recording.
+- Era recordings can be force-ended and time out like other recordings.
+- Classic-family boss kills show the boss at 0%.
+
 ## 1.0.23 - 2026-12-18
 
 ### Fixed
