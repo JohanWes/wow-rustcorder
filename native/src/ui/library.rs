@@ -1297,6 +1297,14 @@ impl Inner {
         self.date_label.set_text("Date range");
         self.rebuild_chip_row();
         self.selection.unselect_all();
+        if family_changed {
+            // The snapshot replaces every row right after this. Removing and
+            // adding columns with the old rows still in place would have GTK
+            // rebuild cells in each of them first.
+            self.state.rebuilding_store.set(true);
+            self.store.remove_all();
+            self.state.rebuilding_store.set(false);
+        }
         self.column_view
             .sort_by_column(None::<&gtk4::ColumnViewColumn>, gtk4::SortType::Ascending);
         if family_changed {

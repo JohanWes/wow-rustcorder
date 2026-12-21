@@ -61,6 +61,8 @@ struct Inner {
     clip_actions: gtk4::Box,
     meter_button: gtk4::ToggleButton,
     meter: DamageMeter,
+    /// The loaded recording's sidecar, until its meter has been read.
+    unread_meter: RefCell<Option<(RecordingId, PathBuf)>>,
     marker_button: gtk4::MenuButton,
     previous_marker_button: gtk4::Button,
     next_marker_button: gtk4::Button,
@@ -292,6 +294,7 @@ impl Player {
             next_marker_button,
             meter_button,
             meter,
+            unread_meter: RefCell::new(None),
             reveal_button,
             bottom_bar,
             bar_hover,
@@ -366,6 +369,7 @@ impl Player {
             let this = Rc::clone(&inner);
             inner.meter_button.connect_toggled(move |button| {
                 this.meter.set_visible(button.is_active());
+                this.load_meter();
             });
         }
         {
@@ -684,7 +688,8 @@ impl Inner {
         };
         // Empty until `load_meter` delivers this entry's meter.
         self.meter.set_entry(None);
-        let sidecar_path = entry.sidecar_path.clone();
+        self.unread_meter
+            .replace(Some((id.clone(), entry.sidecar_path.clone())));
         let uri = gtk4::gio::File::for_path(&entry.media_path)
             .uri()
             .to_string();
@@ -705,7 +710,7 @@ impl Inner {
         self.seek_in_flight.set(false);
         self.pending_seek.set(None);
         self.ended.set(false);
-        self.load_meter(id.clone(), sidecar_path, generation);
+        self.load_meter();
 
         self.error_bar.set_visible(false);
         self.empty_reveal.set_visible(false);
@@ -761,8 +766,16 @@ impl Inner {
 
     /// A sidecar meter can be tens of megabytes, so it is parsed off the GTK
     /// thread. A result that arrives after another load or an unload belongs
-    /// to a recording no longer shown and is dropped.
-    fn load_meter(self: &Rc<Self>, id: RecordingId, sidecar_path: PathBuf, generation: u64) {
+    /// to a recording no longer shown and is dropped. A hidden meter reads
+    /// nothing; showing it calls this again.
+    fn load_meter(self: &Rc<Self>) {
+        if !self.meter_button.is_active() {
+            return;
+        }
+        let Some((id, sidecar_path)) = self.unread_meter.take() else {
+            return;
+        };
+        let generation = self.load_generation.get();
         let this = Rc::clone(self);
         gtk4::glib::spawn_future_local(async move {
             let loaded =
@@ -893,6 +906,7 @@ impl Inner {
         self.empty_reveal.set_visible(false);
         self.stack.set_visible_child_name("placeholder");
         self.timeline.set_entry(None, self.prefs.get());
+        self.unread_meter.take();
         self.meter.set_entry(None);
         self.rebuild_pov_selector();
     }

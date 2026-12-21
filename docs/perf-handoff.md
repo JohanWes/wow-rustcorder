@@ -26,7 +26,8 @@ Elsewhere:
 - Parser plus `ActivityEngine` on 600 MB of a real retail log (86 minutes of
   play): 1.6 s of CPU in total, 0.03% of a core during play.
 - `storage::load_meter` on a 14 to 17 MB sidecar: 25 to 30 ms off the GTK
-  thread, +15 MB retained while the recording is selected.
+  thread, +15 MB retained until another recording is picked. Only read once the
+  meter is shown.
 - `SpellDb::parse` on the first meter view: 14 ms, +8 MB index, plus about
   13 MB of the spell bundle paged in.
 - Loading nine recordings in a row: anonymous memory settles at 100-105 MB.
@@ -39,6 +40,12 @@ Elsewhere:
 - **Finalize without the FFmpeg trim**: the measured replay is concatenated in
   front of the regular recording.
 - **Spell names borrowed from the resource bundle** instead of copied.
+- **Spell icons packed into JPEG sheets** instead of 12,825 PNGs: the spell
+  bundle compresses to 5.9 MB instead of 10.2 MB, in every download.
+- **The meter is read when it is shown**, not on every pick: a hidden meter
+  costs no sidecar read and none of its memory.
+- **The list is emptied before its columns change**: leaving a category of
+  220 rows takes 23 ms to paint instead of 56 ms.
 - **A recording loads only when picked**, so opening the window costs no
   decoder.
 - **Log folders polled once a second** while WoW is not running.
