@@ -7,6 +7,17 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## 1.0.25 - 2026-12-21
+
+### Added
+- A Retail, Classic and Forever switcher under the status card, shown once
+  Logs folders of two games are set. The library and the category counts
+  then show one game at a time, and each game lists only the categories it
+  can record. Manual recordings show in every game.
+
+### Changed
+- Dungeons (Classic) is renamed Dungeons.
+
 ## 1.0.24 - 2026-12-21
 
 ### Added

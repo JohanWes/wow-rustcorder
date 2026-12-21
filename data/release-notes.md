@@ -4,6 +4,9 @@ Commit subjects per release, written by `scripts/generate-release-notes.sh` and
 compiled into the binary: the "What's new" dialog reads the section matching the
 running version. Only `## <version>` headings and `- ` lines are parsed.
 
+## 1.0.25
+- Add a Retail/Classic/Forever game switcher to the library sidebar
+
 ## 1.0.24
 - Add WoW Forever support, per-boss Classic recordings and multi-client log tailing
 - Harden multi-file log tailing against read errors and stale single files

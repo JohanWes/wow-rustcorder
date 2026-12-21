@@ -37,6 +37,16 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.25" date="2026-12-21">
+      <description>
+        <p>
+          With Logs folders of two games set, a Retail, Classic and Forever
+          switcher under the status card shows one game's recordings at a
+          time, and each game lists only the categories it can record.
+          Dungeons (Classic) is now Dungeons.
+        </p>
+      </description>
+    </release>
     <release version="1.0.24" date="2026-12-21">
       <description>
         <p>
