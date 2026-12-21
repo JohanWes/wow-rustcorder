@@ -6,10 +6,10 @@
 //! `scripts/fetch-spell-data.py`:
 //!
 //! ```json
-//! { "Fireball": ["Throws a fiery ball...", "spell_fire_flamebolt"], ... }
+//! { "Fireball": ["Throws a fiery ball...", 11761], ... }
 //! ```
 //!
-//! Each value is `[description, icon_basename]`. Rank variants fold onto
+//! Each value is `[description, icon]`, the icon's index across the sheets. Rank variants fold onto
 //! their base spell's entry, so a lookup by the name a combat log reports
 //! resolves to the right icon and tooltip. Spells without a bundled entry
 //! simply render without an icon or tooltip. No file I/O here: the caller
@@ -26,9 +26,8 @@ use serde::Deserialize;
 pub struct SpellInfo {
     #[serde(borrow)]
     pub description: Cow<'static, str>,
-    /// Icon basename, e.g. `spell_fire_flamebolt`; the PNG lives at
-    /// `/io/github/JohanWes/WarcraftRustcorder/spells/{icon}.png`.
-    pub icon: &'static str,
+    /// Index into the icon sheets, which the damage meter cuts it out of.
+    pub icon: u16,
 }
 
 /// A spell-name map key; a newtype only so serde borrows it.

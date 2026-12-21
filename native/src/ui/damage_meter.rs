@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use gtk4::gdk::Texture;
+use gtk4::gdk::{MemoryFormat, MemoryTexture, Texture, TextureDownloader};
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -77,6 +77,9 @@ const SPELL_ICON_SIZE: i32 = 20;
 /// Resource paths for the bundled spell database and its icons.
 const SPELLS_JSON_RESOURCE: &str = "/io/github/JohanWes/WarcraftRustcorder/spells/spells.json";
 const SPELL_ICON_RESOURCE: &str = "/io/github/JohanWes/WarcraftRustcorder/spells/";
+/// The icon sheets' layout, as `scripts/fetch-spell-data.py` writes them.
+const ICON_SIDE: u16 = 24;
+const ICON_SHEET_SIDE: u16 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -484,9 +487,9 @@ struct Inner {
     /// the meter is shown; `None` until it arrives.
     spell_db: RefCell<Option<SpellDb>>,
     spell_db_requested: Cell<bool>,
-    /// Decoded spell-icon textures keyed by basename, so new rows reuse
-    /// them instead of re-decoding.
-    icons: RefCell<HashMap<String, Texture>>,
+    /// Spell-icon textures keyed by icon index, so new rows reuse them
+    /// instead of decoding their sheet again.
+    icons: RefCell<HashMap<u16, Texture>>,
     /// The video overlay the meter sits on; the tooltip lives here, outside
     /// the meter, so it is never clipped by the scroller.
     overlay: RefCell<Option<gtk4::Overlay>>,
@@ -1781,35 +1784,55 @@ impl Inner {
         });
     }
 
-    /// The row's icon basename if the database knows this spell.
-    fn spell_icon_basename(&self, name: &str) -> Option<&'static str> {
+    /// The row's icon index if the database knows this spell.
+    fn spell_icon(&self, name: &str) -> Option<u16> {
         let db = self.spell_db.borrow();
         db.as_ref()?.lookup(name).map(|info| info.icon)
     }
 
-    /// A cached icon texture for `basename`, decoded once from the resource.
-    fn icon_texture(&self, basename: &str) -> Option<Texture> {
-        if let Some(texture) = self.icons.borrow().get(basename) {
+    /// A cached icon texture, cut once from its sheet in the resource.
+    fn icon_texture(&self, icon: u16) -> Option<Texture> {
+        if let Some(texture) = self.icons.borrow().get(&icon) {
             return Some(texture.clone());
         }
-        let resource = format!("{SPELL_ICON_RESOURCE}{basename}.png");
+        let sheet = icon / (ICON_SHEET_SIDE * ICON_SHEET_SIDE);
+        let resource = format!("{SPELL_ICON_RESOURCE}{sheet:03}.jpg");
         let bytes =
             gtk4::gio::resources_lookup_data(&resource, gtk4::gio::ResourceLookupFlags::NONE)
                 .ok()?;
-        let texture = Texture::from_bytes(&bytes).ok()?;
-        self.icons
-            .borrow_mut()
-            .insert(basename.to_owned(), texture.clone());
+        let sheet = Texture::from_bytes(&bytes)
+            .inspect_err(|error| tracing::warn!(%error, resource, "spell icons unreadable"))
+            .ok()?;
+        let mut downloader = TextureDownloader::new(&sheet);
+        downloader.set_format(MemoryFormat::R8g8b8);
+        let (pixels, stride) = downloader.download_bytes();
+        let side = usize::from(ICON_SIDE);
+        let left = usize::from(icon % ICON_SHEET_SIDE) * side * 3;
+        let top = usize::from(icon / ICON_SHEET_SIDE % ICON_SHEET_SIDE) * side;
+        let mut cell = Vec::with_capacity(side * side * 3);
+        for y in top..top + side {
+            let start = y * stride + left;
+            cell.extend_from_slice(pixels.get(start..start + side * 3)?);
+        }
+        let texture = MemoryTexture::new(
+            ICON_SIDE.into(),
+            ICON_SIDE.into(),
+            MemoryFormat::R8g8b8,
+            &gtk4::glib::Bytes::from_owned(cell),
+            side * 3,
+        )
+        .upcast::<Texture>();
+        self.icons.borrow_mut().insert(icon, texture.clone());
         Some(texture)
     }
 
     /// Prepend a small spell icon to a row's label line and arm its hover
     /// tooltip. False when the spell has no bundled icon.
     fn attach_spell_icon(self: &Rc<Self>, line: &gtk4::Box, spell: &str) -> bool {
-        let Some(basename) = self.spell_icon_basename(spell) else {
+        let Some(icon) = self.spell_icon(spell) else {
             return false;
         };
-        let Some(texture) = self.icon_texture(basename) else {
+        let Some(texture) = self.icon_texture(icon) else {
             return false;
         };
         let icon = gtk4::Picture::for_paintable(&texture);

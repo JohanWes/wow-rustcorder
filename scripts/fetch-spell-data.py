@@ -5,11 +5,13 @@
 
 Fetches the fully hotfix-merged SpellName, Spell and SpellMisc tables from the
 wago.tools db2-find API, joins them into a compact data/spells/spells.json
-(name/description/icon per spell), and downloads + decodes the icon textures
-(BLP1/BLP2 -> 24x24 PNG) into data/spells/icons/.
+(name/description/icon per spell), downloads + decodes the icon textures
+(BLP1/BLP2 -> 24x24 PNG) into the cache, and packs them into JPEG sheets in
+data/spells/icons/. Sheets because thousands of tiny image files hardly
+compress: they were most of the app's download.
 
 The API pages at 25 rows/page, so the table dumps are cached on disk and only
-missing pages are refetched on a re-run. Everything generated under
+missing pages and icons are refetched on a re-run. Everything generated under
 data/spells/ is meant to be committed.
 
 Usage:
@@ -21,6 +23,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
@@ -41,8 +44,13 @@ CACHE = os.environ.get("SPELLDB_CACHE", os.path.join(ROOT, "scripts", ".cache-sp
 
 UA = {"User-Agent": "warcraft-rustcorder-spelldb/1.0 (spell database builder)"}
 WORKERS = 48
+ICON_CACHE = os.path.join(CACHE, "icons")
+# The damage meter cuts icons out of the sheets by these two numbers
+# (ICON_SIDE and ICON_SHEET_SIDE in native/src/ui/damage_meter.rs). 24 is a
+# multiple of JPEG's 8 px blocks, so neighbours do not bleed into each other.
 ICON_SIZE = 24
-ICON_COLORS = 64
+SHEET_SIDE = 8
+SHEET_QUALITY = 75
 
 # wago.tools API routes.
 BUILDS_URL = "https://wago.tools/api/builds/wow/latest"
@@ -426,33 +434,18 @@ def icon_names_for(fdids, files):
 
 
 def fetch_icons(fdids, build, files):
-    """Download + decode each requested icon FileDataID once, into ICON_DIR."""
-    os.makedirs(ICON_DIR, exist_ok=True)
+    """Download + decode each requested icon FileDataID once, into ICON_CACHE."""
+    os.makedirs(ICON_CACHE, exist_ok=True)
     fdids = [f for f in set(fdids) if f]
     print(f"unique icons to fetch: {len(fdids)}")
-
-    def write_icon(img, out):
-        """Store a compact indexed PNG sized just above the 20 px row use."""
-        img = img.convert("RGBA").resize((ICON_SIZE, ICON_SIZE), Image.LANCZOS)
-        img = img.quantize(
-            colors=ICON_COLORS,
-            method=Image.Quantize.FASTOCTREE,
-            dither=Image.Dither.NONE,
-        )
-        img.save(out, optimize=True)
 
     def fetch_one(fdid):
         path = files.get(str(fdid))
         if not path or not path.startswith("interface/icons/"):
             return None
         name = os.path.basename(path)[: -len(".blp")]
-        out = os.path.join(ICON_DIR, name + ".png")
+        out = os.path.join(ICON_CACHE, name + ".png")
         if os.path.exists(out) and os.path.getsize(out) > 0:
-            # Re-optimize existing assets when the size/palette policy changes
-            # without downloading their source BLP again.
-            with Image.open(out) as img:
-                if img.size != (ICON_SIZE, ICON_SIZE) or img.mode != "P":
-                    write_icon(img, out)
             return (fdid, name)
         try:
             blp = http_bytes(CASC_URL.format(fdid=fdid, build=build))
@@ -460,7 +453,8 @@ def fetch_icons(fdids, build, files):
         except Exception as exc:
             print(f"  skip icon {fdid} ({path}): {exc}")
             return None
-        write_icon(img, out)
+        # Just above the 20 px the meter rows use.
+        img.convert("RGBA").resize((ICON_SIZE, ICON_SIZE), Image.LANCZOS).save(out)
         return (fdid, name)
 
     results = {}
@@ -470,6 +464,34 @@ def fetch_icons(fdids, build, files):
                 results[got[0]] = got[1]
     print(f"icons written: {len(results)}")
     return results
+
+
+def pack_icons(names):
+    """Write the icon sheets; return {name: index}, numbered across sheets.
+
+    Icons missing from the cache (failed downloads) are left out. Sorted by
+    name, which keeps the numbering stable and puts similar icons together.
+    """
+    names = sorted(n for n in names if os.path.exists(os.path.join(ICON_CACHE, n + ".png")))
+    shutil.rmtree(ICON_DIR, ignore_errors=True)
+    os.makedirs(ICON_DIR)
+    per_sheet = SHEET_SIDE * SHEET_SIDE
+    for start in range(0, len(names), per_sheet):
+        side = SHEET_SIDE * ICON_SIZE
+        sheet = Image.new("RGB", (side, side))
+        for cell, name in enumerate(names[start : start + per_sheet]):
+            with Image.open(os.path.join(ICON_CACHE, name + ".png")) as img:
+                img = img.convert("RGBA")
+            at = (cell % SHEET_SIDE * ICON_SIZE, cell // SHEET_SIDE * ICON_SIZE)
+            sheet.paste(img, at, mask=img)
+        sheet.save(
+            os.path.join(ICON_DIR, f"{start // per_sheet:03}.jpg"),
+            quality=SHEET_QUALITY,
+            subsampling=0,
+            optimize=True,
+            progressive=True,
+        )
+    return {name: index for index, name in enumerate(names)}
 
 
 def spells_json(spell_id_to_name, spell_id_to_desc, spell_id_to_icon, icon_fdid_to_name):
@@ -511,9 +533,9 @@ def spells_json(spell_id_to_name, spell_id_to_desc, spell_id_to_icon, icon_fdid_
 
 
 def update_gresource():
-    """Write data/spells.gresource.xml from spells.json plus the icons on disk.
+    """Write data/spells.gresource.xml from spells.json plus the icon sheets.
 
-    The file is regenerated whole, so renamed or dropped icons never linger.
+    The file is regenerated whole, so dropped sheets never linger.
     """
     root = ET.Element("gresources")
     root.append(
@@ -525,7 +547,7 @@ def update_gresource():
     resource = ET.SubElement(root, "gresource", prefix=SPELLS_PREFIX)
     ET.SubElement(resource, "file", alias="spells.json").text = "spells/spells.json"
     for f in sorted(os.listdir(ICON_DIR)):
-        if f.endswith(".png"):
+        if f.endswith(".jpg"):
             ET.SubElement(resource, "file", alias=f).text = f"spells/icons/{f}"
     tree = ET.ElementTree(root)
     ET.indent(tree, space="  ")
@@ -582,20 +604,21 @@ def main():
     name_to_fdid = {name: fdid for fdid, name in icon_fdid_to_name.items()}
     needed = {name_to_fdid[icon] for _, icon in entries.values() if icon in name_to_fdid}
     fetch_icons(needed, build, files)
-    # Scope changes retire icons; drop anything no entry references anymore.
-    referenced = {icon for _, icon in entries.values()}
-    for f in os.listdir(ICON_DIR):
-        if f.endswith(".png") and f[: -len(".png")] not in referenced:
-            os.remove(os.path.join(ICON_DIR, f))
+    write_bundle(entries)
 
-    os.makedirs(SPELLS_DIR, exist_ok=True)
+
+def write_bundle(entries):
+    """Pack the cached icons and write everything under data/spells/."""
+    index = pack_icons({icon for _, icon in entries.values()})
+    entries = {
+        name: [desc, index[icon]] for name, (desc, icon) in entries.items() if icon in index
+    }
     with open(os.path.join(SPELLS_DIR, "spells.json"), "w") as fh:
         json.dump(entries, fh, ensure_ascii=False, separators=(",", ":"))
     json_size = os.path.getsize(os.path.join(SPELLS_DIR, "spells.json"))
     icon_size = sum(
         os.path.getsize(os.path.join(ICON_DIR, f))
         for f in os.listdir(ICON_DIR)
-        if f.endswith(".png")
     )
     print(f"spells.json: {json_size / 1e6:.2f} MB, icons: {icon_size / 1e6:.2f} MB")
     update_gresource()
