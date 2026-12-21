@@ -244,8 +244,8 @@ pub fn parse_line(
             encounter_id: number(&fields, 1)?,
             name: text(&fields, 2)?.to_owned(),
             difficulty_id: number(&fields, 3)?,
-            group_size: optional_number(&fields, 4)?.unwrap_or(0),
-            instance_id: optional_number(&fields, 5)?.unwrap_or(0),
+            group_size: lenient_number(&fields, 4).unwrap_or(0),
+            instance_id: lenient_number(&fields, 5).unwrap_or(0),
         },
         "ENCOUNTER_END" => CombatEvent::EncounterEnded {
             encounter_id: number(&fields, 1)?,

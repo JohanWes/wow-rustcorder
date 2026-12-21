@@ -236,6 +236,7 @@ impl ActivityEngine {
         let Some(active) = state.active.take() else {
             return Vec::new();
         };
+        state.last_end = Some((state.active_source, occurred_at_ms));
         let config = self.config.clone().unwrap_or_default();
         let mut actions = Vec::new();
         let finished_before = self.finished.len();

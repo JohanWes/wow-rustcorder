@@ -99,7 +99,7 @@ impl LogTailer {
             last_error: None,
         };
         for (path, metadata) in log_files(&tailer.source)? {
-            tailer.add(path, &metadata, true)?;
+            tailer.add(path, &metadata, true);
         }
         Ok(tailer)
     }
@@ -127,8 +127,10 @@ impl LogTailer {
         let now = Instant::now();
         let mut events = Vec::new();
         let mut failure = None;
+        // A configured single file is always read.
+        let single_file = self.source.is_file();
         for cursor in &mut self.files {
-            if cursor.live_until.is_none_or(|until| now >= until) {
+            if !single_file && cursor.live_until.is_none_or(|until| now >= until) {
                 continue;
             }
             match cursor.read_appended(&mut events) {
@@ -169,7 +171,7 @@ impl LogTailer {
                         cursor.live_until = Some(now + LIVE_WINDOW);
                     }
                 }
-                None => self.add(path, &metadata, false)?,
+                None => self.add(path, &metadata, false),
             }
         }
         Ok(())
@@ -177,7 +179,7 @@ impl LogTailer {
 
     /// Track a combat log: one present at open starts at its end, a new one
     /// at its start.
-    fn add(&mut self, path: PathBuf, metadata: &Metadata, at_open: bool) -> Result<(), LogError> {
+    fn add(&mut self, path: PathBuf, metadata: &Metadata, at_open: bool) {
         let offset = if at_open { metadata.len() } else { 0 };
         let modified = metadata.modified().ok();
         let recent = modified
@@ -185,7 +187,9 @@ impl LogTailer {
             .is_some_and(|age| age < LIVE_WINDOW);
         let cursor = FileCursor {
             id: self.next_id,
-            checkpoint: read_checkpoint(&path, offset)?,
+            // Unreadable now: the file is still followed, without a
+            // truncation check until its next read.
+            checkpoint: read_checkpoint(&path, offset).unwrap_or_default(),
             path,
             flavor: self.flavor.clone(),
             identity: file_identity(metadata),
@@ -202,7 +206,6 @@ impl LogTailer {
         };
         self.next_id += 1;
         self.files.push(cursor);
-        Ok(())
     }
 
     #[cfg(test)]
@@ -242,7 +245,6 @@ impl FileCursor {
             .map_err(|source| self.io_error(source))?;
         let mut remaining = available;
         let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
-        let first = events.len();
         while remaining > 0 {
             let amount = remaining.min(READ_CHUNK_BYTES as u64) as usize;
             let bytes_read = file
@@ -254,13 +256,14 @@ impl FileCursor {
             let read_start = self.offset;
             self.offset += bytes_read as u64;
             remaining -= bytes_read as u64;
-            let consumed = self.consume(&buffer[..bytes_read], read_start);
-            events.extend(consumed);
+            for mut event in self.consume(&buffer[..bytes_read], read_start) {
+                event.source = self.id;
+                events.push(event);
+            }
         }
-        for event in &mut events[first..] {
-            event.source = self.id;
-        }
-        self.checkpoint = read_checkpoint(&self.path, self.offset)?;
+        // A failed checkpoint read must not look like a truncation, which
+        // would replay the whole file: skip the check once instead.
+        self.checkpoint = read_checkpoint(&self.path, self.offset).unwrap_or_default();
         Ok(true)
     }
 
