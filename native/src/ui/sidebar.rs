@@ -25,6 +25,8 @@ pub struct RowView {
 
 /// `hide_empty_categories` hides only zero-entry categories, only once the
 /// library holds any video; Manual stays visible while manual recording is on.
+/// Dungeons (Classic) shows only once a Classic, Era or Forever Logs folder is
+/// set, or once it holds recordings.
 pub fn rows(snapshot: &AppSnapshot) -> Vec<RowView> {
     let total: usize = snapshot
         .category_counts
@@ -40,10 +42,21 @@ pub fn rows(snapshot: &AppSnapshot) -> Vec<RowView> {
                 .find(|(candidate, _)| candidate == category)
                 .map_or(0, |(_, count)| *count);
             let force_show = *category == Category::Manual && snapshot.config.manual.enabled;
-            let visible = !snapshot.config.interface.hide_empty_categories
-                || total == 0
-                || count > 0
-                || force_show;
+            let flavors = &snapshot.config.flavors;
+            let classic_set = [
+                &flavors.classic,
+                &flavors.classic_ptr,
+                &flavors.era,
+                &flavors.forever,
+            ]
+            .iter()
+            .any(|flavor| !flavor.log_dir.path.as_os_str().is_empty());
+            let shown_when_empty = !snapshot.config.interface.hide_empty_categories || total == 0;
+            let visible = if *category == Category::Dungeons {
+                count > 0 || (classic_set && shown_when_empty)
+            } else {
+                shown_when_empty || count > 0 || force_show
+            };
             RowView {
                 category: category.clone(),
                 count,
@@ -269,14 +282,25 @@ mod tests {
                 .expect("row exists")
                 .visible
         };
-        // An empty library hides nothing.
-        let empty = snapshot(Vec::new(), true, false);
-        assert!(rows(&empty).iter().all(|view| view.visible));
+        // An empty library hides nothing but Dungeons (Classic), which waits
+        // for a Classic, Era or Forever Logs folder.
+        let mut empty = snapshot(Vec::new(), true, false);
+        assert!(
+            rows(&empty)
+                .iter()
+                .all(|view| view.visible != (view.category == Category::Dungeons))
+        );
+        empty.config.flavors.forever.log_dir.path = "/wow/_forever_/Logs".into();
+        assert!(visible(&empty, Category::Dungeons));
 
         let filled = snapshot(vec![(Category::Raids, 3)], true, false);
         assert!(visible(&filled, Category::Raids));
         assert!(!visible(&filled, Category::TwoVTwo));
         assert!(!visible(&filled, Category::Manual));
+        // Hide empty categories also hides an empty Dungeons (Classic).
+        let mut filled = filled;
+        filled.config.flavors.era.log_dir.path = "/wow/_classic_era_/Logs".into();
+        assert!(!visible(&filled, Category::Dungeons));
 
         // Manual stays while manual recording is enabled.
         let manual = snapshot(vec![(Category::Raids, 3)], true, true);

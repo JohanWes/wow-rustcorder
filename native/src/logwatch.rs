@@ -21,16 +21,12 @@ const ACTIVE_FILE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub enum LogError {
     Io { path: PathBuf, source: io::Error },
-    NoActiveLog(PathBuf),
 }
 
 impl fmt::Display for LogError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
-            Self::NoActiveLog(path) => {
-                write!(formatter, "no WoWCombatLog*.txt file in {}", path.display())
-            }
         }
     }
 }
@@ -41,8 +37,28 @@ struct FileIdentity {
     inode: u64,
 }
 
+/// A combat log grown within this window is read every poll; the rest are
+/// only checked on the directory scan.
+const LIVE_WINDOW: Duration = Duration::from_secs(600);
+
+/// Follows every combat log in a Logs folder (or one configured file). Each
+/// file is read from where it was last left: several WoW clients can log
+/// into one folder at once, and a client that logs again appends to its old
+/// file. Events carry their file's id in `ParsedEvent::source`.
 pub struct LogTailer {
     source: PathBuf,
+    flavor: GameFlavor,
+    base_context: ParseTimeContext,
+    files: Vec<FileCursor>,
+    next_id: u32,
+    source_modified: Option<SystemTime>,
+    next_scan: Instant,
+    /// The last poll error logged, so a persistent one is logged only once.
+    last_error: Option<String>,
+}
+
+struct FileCursor {
+    id: u32,
     path: PathBuf,
     flavor: GameFlavor,
     identity: FileIdentity,
@@ -52,69 +68,40 @@ pub struct LogTailer {
     line_number: u64,
     base_context: ParseTimeContext,
     time_context: ParseTimeContext,
+    /// Opened at its end: its header is read when it first grows.
+    header_pending: bool,
     checkpoint: Vec<u8>,
     observed_len: u64,
     observed_modified: Option<SystemTime>,
-    source_modified: Option<SystemTime>,
-    next_active_refresh: Instant,
-    /// The last poll error logged, so a persistent one is logged only once.
-    last_error: Option<String>,
+    live_until: Option<Instant>,
 }
 
 impl LogTailer {
     /// Open a configured Logs directory (or a concrete log file) for live use.
-    /// Existing bytes are deliberately ignored. A Logs directory without a
-    /// combat log yet is watched until WoW creates one, read from its start.
+    /// Existing bytes are deliberately ignored. A combat log created later
+    /// is read from its start.
     pub fn open(
         source: PathBuf,
         flavor: GameFlavor,
         time_context: ParseTimeContext,
     ) -> Result<Self, LogError> {
-        let (path, metadata) = match active_path(&source) {
-            Ok(path) => {
-                let metadata = metadata(&path)?;
-                (path, Some(metadata))
-            }
-            Err(LogError::NoActiveLog(_)) => (PathBuf::new(), None),
-            Err(error) => return Err(error),
-        };
-        let identity = metadata.as_ref().map_or(
-            FileIdentity {
-                device: 0,
-                inode: 0,
-            },
-            file_identity,
-        );
-        let offset = metadata.as_ref().map_or(0, Metadata::len);
-        let (checkpoint, seeded_context) = if metadata.is_some() {
-            (
-                read_checkpoint(&path, offset)?,
-                probe_header_context(&path, time_context)?,
-            )
-        } else {
-            (Vec::new(), time_context)
-        };
         let source_modified = (!source.is_file())
             .then(|| fs::metadata(&source).ok()?.modified().ok())
             .flatten();
-        Ok(Self {
+        let mut tailer = Self {
             source,
-            path,
             flavor,
-            identity,
-            offset,
-            incomplete: Vec::new(),
-            incomplete_offset: offset,
-            line_number: 0,
             base_context: time_context,
-            time_context: seeded_context,
-            checkpoint,
-            observed_len: offset,
-            observed_modified: metadata.and_then(|metadata| metadata.modified().ok()),
+            files: Vec::new(),
+            next_id: 0,
             source_modified,
-            next_active_refresh: Instant::now() + ACTIVE_FILE_REFRESH_INTERVAL,
+            next_scan: Instant::now() + ACTIVE_FILE_REFRESH_INTERVAL,
             last_error: None,
-        })
+        };
+        for (path, metadata) in log_files(&tailer.source)? {
+            tailer.add(path, &metadata, true)?;
+        }
+        Ok(tailer)
     }
 
     /// Read whatever was appended since the last poll. Errors are also
@@ -136,10 +123,98 @@ impl LogTailer {
     }
 
     fn read_appended(&mut self) -> Result<Vec<ParsedEvent>, LogError> {
-        self.refresh_active_file()?;
-        if self.waiting() {
-            return Ok(Vec::new());
+        self.scan()?;
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let mut failure = None;
+        for cursor in &mut self.files {
+            if cursor.live_until.is_none_or(|until| now >= until) {
+                continue;
+            }
+            match cursor.read_appended(&mut events) {
+                Ok(true) => cursor.live_until = Some(now + LIVE_WINDOW),
+                Ok(false) => {}
+                Err(error) => failure = failure.or(Some(error)),
+            }
         }
+        // Events already read are kept: their offsets have moved on.
+        match failure {
+            Some(error) if events.is_empty() => Err(error),
+            _ => Ok(events),
+        }
+    }
+
+    /// Find new and grown combat logs: immediately when the directory
+    /// changes, otherwise every couple of seconds.
+    fn scan(&mut self) -> Result<(), LogError> {
+        if self.source.is_file() {
+            return Ok(());
+        }
+        let source_modified = metadata(&self.source)?.modified().ok();
+        let now = Instant::now();
+        if source_modified == self.source_modified && now < self.next_scan {
+            return Ok(());
+        }
+        self.source_modified = source_modified;
+        self.next_scan = now + ACTIVE_FILE_REFRESH_INTERVAL;
+        let found = log_files(&self.source)?;
+        self.files
+            .retain(|cursor| found.iter().any(|(path, _)| *path == cursor.path));
+        for (path, metadata) in found {
+            match self.files.iter_mut().find(|cursor| cursor.path == path) {
+                Some(cursor) => {
+                    if metadata.len() != cursor.observed_len
+                        || metadata.modified().ok() != cursor.observed_modified
+                    {
+                        cursor.live_until = Some(now + LIVE_WINDOW);
+                    }
+                }
+                None => self.add(path, &metadata, false)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Track a combat log: one present at open starts at its end, a new one
+    /// at its start.
+    fn add(&mut self, path: PathBuf, metadata: &Metadata, at_open: bool) -> Result<(), LogError> {
+        let offset = if at_open { metadata.len() } else { 0 };
+        let modified = metadata.modified().ok();
+        let recent = modified
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age < LIVE_WINDOW);
+        let cursor = FileCursor {
+            id: self.next_id,
+            checkpoint: read_checkpoint(&path, offset)?,
+            path,
+            flavor: self.flavor.clone(),
+            identity: file_identity(metadata),
+            offset,
+            incomplete: Vec::new(),
+            incomplete_offset: offset,
+            line_number: 0,
+            base_context: self.base_context,
+            time_context: self.base_context,
+            header_pending: offset > 0,
+            observed_len: offset,
+            observed_modified: if at_open { modified } else { None },
+            live_until: (!at_open || recent).then(|| Instant::now() + LIVE_WINDOW),
+        };
+        self.next_id += 1;
+        self.files.push(cursor);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn path_of(&self, source: u32) -> &Path {
+        let cursor = self.files.iter().find(|cursor| cursor.id == source);
+        &cursor.expect("known source").path
+    }
+}
+
+impl FileCursor {
+    /// Read what was appended; true when the file changed.
+    fn read_appended(&mut self, events: &mut Vec<ParsedEvent>) -> Result<bool, LogError> {
         let current_metadata = metadata(&self.path)?;
         let current_identity = file_identity(&current_metadata);
         let current_modified = current_metadata.modified().ok();
@@ -156,14 +231,18 @@ impl LogTailer {
         self.observed_len = current_metadata.len();
         self.observed_modified = current_modified;
         if available == 0 {
-            return Ok(Vec::new());
+            return Ok(metadata_changed);
+        }
+        if self.header_pending {
+            self.time_context = probe_header_context(&self.path, self.base_context)?;
+            self.header_pending = false;
         }
         let mut file = File::open(&self.path).map_err(|source| self.io_error(source))?;
         file.seek(SeekFrom::Start(self.offset))
             .map_err(|source| self.io_error(source))?;
         let mut remaining = available;
         let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
-        let mut events = Vec::new();
+        let first = events.len();
         while remaining > 0 {
             let amount = remaining.min(READ_CHUNK_BYTES as u64) as usize;
             let bytes_read = file
@@ -175,40 +254,14 @@ impl LogTailer {
             let read_start = self.offset;
             self.offset += bytes_read as u64;
             remaining -= bytes_read as u64;
-            events.extend(self.consume(&buffer[..bytes_read], read_start));
+            let consumed = self.consume(&buffer[..bytes_read], read_start);
+            events.extend(consumed);
+        }
+        for event in &mut events[first..] {
+            event.source = self.id;
         }
         self.checkpoint = read_checkpoint(&self.path, self.offset)?;
-        Ok(events)
-    }
-
-    fn refresh_active_file(&mut self) -> Result<(), LogError> {
-        if self.source.is_file() {
-            return Ok(());
-        }
-        let source_metadata = metadata(&self.source)?;
-        let source_modified = source_metadata.modified().ok();
-        let now = Instant::now();
-        if source_modified == self.source_modified && now < self.next_active_refresh {
-            return Ok(());
-        }
-        self.source_modified = source_modified;
-        self.next_active_refresh = now + ACTIVE_FILE_REFRESH_INTERVAL;
-        let active = match active_path(&self.source) {
-            Err(LogError::NoActiveLog(_)) if self.waiting() => return Ok(()),
-            active => active?,
-        };
-        if active == self.path {
-            return Ok(());
-        }
-        let metadata = metadata(&active)?;
-        self.path = active;
-        self.reset_for_file(file_identity(&metadata));
-        Ok(())
-    }
-
-    /// Watching a Logs directory that has no combat log yet.
-    fn waiting(&self) -> bool {
-        self.path.as_os_str().is_empty()
+        Ok(true)
     }
 
     fn reset_for_file(&mut self, identity: FileIdentity) {
@@ -223,6 +276,7 @@ impl LogTailer {
         // A rotated-in or truncated file starts from the caller's base
         // context; consuming its header reseeds the layout if it has one.
         self.time_context = self.base_context;
+        self.header_pending = false;
     }
 
     fn checkpoint_matches(&self) -> Result<bool, LogError> {
@@ -306,9 +360,11 @@ impl LogTailer {
     }
 }
 
-fn active_path(source: &Path) -> Result<PathBuf, LogError> {
+/// The combat logs to follow: the configured file, or every
+/// `WoWCombatLog*.txt` in the folder, oldest first.
+fn log_files(source: &Path) -> Result<Vec<(PathBuf, Metadata)>, LogError> {
     if source.is_file() {
-        return Ok(source.to_owned());
+        return Ok(vec![(source.to_owned(), metadata(source)?)]);
     }
     let entries = fs::read_dir(source).map_err(|source_error| LogError::Io {
         path: source.to_owned(),
@@ -325,19 +381,24 @@ fn active_path(source: &Path) -> Result<PathBuf, LogError> {
         if !name.starts_with("WoWCombatLog") || !name.ends_with(".txt") {
             continue;
         }
-        let metadata = entry.metadata().map_err(|source_error| LogError::Io {
-            path: entry.path(),
-            source: source_error,
-        })?;
+        let Ok(metadata) = fs::metadata(entry.path()) else {
+            // Deleted since the directory was read.
+            continue;
+        };
         if metadata.is_file() {
-            candidates.push((metadata.modified().ok(), name.into_owned(), entry.path()));
+            candidates.push((
+                metadata.modified().ok(),
+                name.into_owned(),
+                entry.path(),
+                metadata,
+            ));
         }
     }
     candidates.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-    candidates
-        .pop()
-        .map(|(_, _, path)| path)
-        .ok_or_else(|| LogError::NoActiveLog(source.to_owned()))
+    Ok(candidates
+        .into_iter()
+        .map(|(_, _, path, metadata)| (path, metadata))
+        .collect())
 }
 
 fn metadata(path: &Path) -> Result<Metadata, LogError> {
@@ -526,8 +587,50 @@ mod tests {
 
         let second = directory.join("WoWCombatLog-2.txt");
         fs::write(&second, EVENT).unwrap();
-        assert_eq!(tailer.poll().unwrap().len(), 1);
-        assert_eq!(tailer.path, second);
+        let events = tailer.poll().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(tailer.path_of(events[0].source), second);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn two_clients_old_file_resumes_where_it_was_and_both_files_are_read() {
+        let directory = test_directory();
+        let korvus = directory.join("WoWCombatLog-1.txt");
+        let igor = directory.join("WoWCombatLog-2.txt");
+        let old_event = EVENT.replace("Training Construct", "Retired Construct");
+        fs::write(&korvus, old_event.repeat(3)).unwrap();
+        fs::write(&igor, old_event.repeat(2)).unwrap();
+        // Korvus's file has been idle for hours, so only the scan finds it.
+        let hours_ago = SystemTime::now() - Duration::from_secs(3 * 3600);
+        File::options()
+            .write(true)
+            .open(&korvus)
+            .unwrap()
+            .set_modified(hours_ago)
+            .unwrap();
+        let mut tailer = LogTailer::open(directory.clone(), GameFlavor::Retail, CONTEXT).unwrap();
+        assert!(tailer.poll().unwrap().is_empty());
+
+        // The older file logs again: only its new line is read.
+        let append = |path: &Path| {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(EVENT.as_bytes()).unwrap();
+        };
+        append(&korvus);
+        append(&igor);
+        let is_new = |event: &ParsedEvent| matches!(&event.event, CombatEvent::EncounterStarted { name, .. } if name == "Training Construct");
+        // Igor's live file is read at once; appends leave the directory
+        // untouched, so Korvus's idle file waits for the scan interval.
+        let events = tailer.poll().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(is_new(&events[0]));
+        assert_eq!(tailer.path_of(events[0].source), igor);
+        std::thread::sleep(ACTIVE_FILE_REFRESH_INTERVAL);
+        let events = tailer.poll().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(is_new(&events[0]));
+        assert_eq!(tailer.path_of(events[0].source), korvus);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -590,7 +693,7 @@ mod tests {
             &events[0].event,
             CombatEvent::Damage { amount: 46, .. }
         ));
-        assert_eq!(tailer.path, second);
+        assert_eq!(tailer.path_of(events[0].source), second);
 
         // A new file with its own header reseeds the wider layout.
         let third = directory.join("WoWCombatLog-3.txt");
@@ -601,7 +704,7 @@ mod tests {
             &events[0].event,
             CombatEvent::Damage { amount: 46, .. }
         ));
-        assert_eq!(tailer.path, third);
+        assert_eq!(tailer.path_of(events[0].source), third);
         fs::remove_dir_all(directory).unwrap();
     }
 

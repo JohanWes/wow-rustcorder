@@ -83,22 +83,23 @@ impl Chip {
 
 /// Spec id → the owning class's CSS class, for class-colored player names.
 /// The last ID of each class is the game's "Initial" spec: a class without a
-/// spec, which is all a Classic log may reveal about a player.
+/// spec, which is all a Classic log may reveal about a player. Forever has no
+/// specs: its logs carry one id per class (1482-1491).
 pub fn class_css_class(spec_id: u16) -> Option<&'static str> {
     Some(match spec_id {
         250..=252 | 1455 => "wr-class-death-knight",
         577 | 581 | 1480 | 1456 => "wr-class-demon-hunter",
-        102..=105 | 1447 => "wr-class-druid",
+        102..=105 | 1447 | 1484 => "wr-class-druid",
         1467 | 1468 | 1473 | 1465 => "wr-class-evoker",
-        253..=255 | 1448 => "wr-class-hunter",
-        62..=64 | 1449 => "wr-class-mage",
+        253..=255 | 1448 | 1485 => "wr-class-hunter",
+        62..=64 | 1449 | 1482 => "wr-class-mage",
         268..=270 | 1450 => "wr-class-monk",
-        65 | 66 | 70 | 1451 => "wr-class-paladin",
-        256..=258 | 1452 => "wr-class-priest",
-        259..=261 | 1453 => "wr-class-rogue",
-        262..=264 | 1444 => "wr-class-shaman",
-        265..=267 | 1454 => "wr-class-warlock",
-        71..=73 | 1446 => "wr-class-warrior",
+        65 | 66 | 70 | 1451 | 1486 => "wr-class-paladin",
+        256..=258 | 1452 | 1487 => "wr-class-priest",
+        259..=261 | 1453 | 1488 => "wr-class-rogue",
+        262..=264 | 1444 | 1489 => "wr-class-shaman",
+        265..=267 | 1454 | 1490 => "wr-class-warlock",
+        71..=73 | 1446 | 1491 => "wr-class-warrior",
         _ => return None,
     })
 }
@@ -124,6 +125,7 @@ pub fn suggestions_for_entry(entry: &LibraryEntry) -> Vec<Chip> {
         GameFlavor::Retail => chips.push(Chip::new(GROUP_FLAVOUR, "Retail")),
         // Era recordings persist as Classic.
         GameFlavor::Classic | GameFlavor::Era => chips.push(Chip::new(GROUP_FLAVOUR, "Classic")),
+        GameFlavor::Forever => chips.push(Chip::new(GROUP_FLAVOUR, "Forever")),
         GameFlavor::Unknown(_) => {}
     }
     if let Some(player) = &entry.player {
@@ -291,6 +293,9 @@ static SPEC_NAMES: &[(u16, &str)] = &[
     (260, "Outlaw"), (261, "Subtlety"), (262, "Elemental"), (263, "Enhancement"), (264, "Restoration"),
     (265, "Affliction"), (266, "Demonology"), (267, "Destruction"), (71, "Arms"), (72, "Fury"),
     (73, "Protection"),
+    // Forever's class ids.
+    (1482, "Mage"), (1484, "Druid"), (1485, "Hunter"), (1486, "Paladin"), (1487, "Priest"),
+    (1488, "Rogue"), (1489, "Shaman"), (1490, "Warlock"), (1491, "Warrior"),
 ];
 
 #[rustfmt::skip]

@@ -14,7 +14,8 @@ focus on low CPU, memory and disk use while you play.
 ## Features
 
 - **Automatic recording** of raid pulls, Mythic+, arenas, solo shuffle and
-  battlegrounds, starting from before the activity was detected.
+  battlegrounds, starting from before the activity was detected. In Classic,
+  Era and WoW Forever every raid and dungeon boss pull is its own recording.
 - **Library** you can sort, search, filter by date, tag and protect. Past the
   storage limit in Settings (50 GiB by default), the oldest unprotected
   recordings are deleted.
@@ -95,6 +96,12 @@ available.
    such as
    [SimpleCombatLogger](https://www.curseforge.com/wow/addons/simplecombatlogger).
 4. Leave the app running. Each activity appears in the library when it ends.
+
+For WoW Forever, enable the **Forever** row and choose
+`.../World of Warcraft/_forever_/Logs`. Forever addons can still start combat
+logging, so use a Forever auto-logging addon or type `/combatlog`. Classic,
+Era and Forever dungeon boss pulls go to **Dungeons (Classic)**, which shows once
+one of their Logs folders is set.
 
 ## Development
 

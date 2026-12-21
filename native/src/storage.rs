@@ -1223,7 +1223,7 @@ impl LegacySidecar {
                     .clone()
                     .or_else(|| self.legacy_place_name()),
             },
-            Category::Raids => ActivityDetails::Raid {
+            Category::Raids | Category::Dungeons => ActivityDetails::Raid {
                 zone_id: self.zone_id,
                 zone_name: self.zone_name.clone(),
                 encounter_id: self.encounter_id,
@@ -1306,6 +1306,7 @@ fn legacy_flavor(value: Option<&str>) -> GameFlavor {
     match value {
         Some("Retail") | None => GameFlavor::Retail,
         Some("Classic") => GameFlavor::Classic,
+        Some("Forever") => GameFlavor::Forever,
         Some(other) => GameFlavor::Unknown(other.to_owned()),
     }
 }

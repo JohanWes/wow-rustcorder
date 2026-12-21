@@ -9,6 +9,9 @@ use crate::domain::{GameFlavor, MeterMetric};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedEvent {
     pub flavor: GameFlavor,
+    /// Which log file of the flavour it came from (several WoW clients can
+    /// log into one folder); 0 outside live tailing.
+    pub source: u32,
     pub occurred_at_ms: i64,
     pub event: CombatEvent,
 }
@@ -17,6 +20,7 @@ pub struct ParsedEvent {
 pub enum CombatEvent {
     ZoneChanged {
         zone_id: u32,
+        zone_name: String,
         /// 0 outside instances and when the line carries none.
         difficulty_id: u32,
     },
@@ -24,8 +28,13 @@ pub enum CombatEvent {
         encounter_id: u32,
         name: String,
         difficulty_id: u32,
+        /// 0 when the line carries none.
+        group_size: u32,
+        /// The instance's map id.
+        instance_id: u32,
     },
     EncounterEnded {
+        encounter_id: u32,
         difficulty_id: u32,
         success: bool,
     },
@@ -225,14 +234,21 @@ pub fn parse_line(
     let event = match event_name {
         "ZONE_CHANGE" => CombatEvent::ZoneChanged {
             zone_id: number(&fields, 1)?,
+            zone_name: fields
+                .get(2)
+                .map(|name| name.to_string())
+                .unwrap_or_default(),
             difficulty_id: optional_number(&fields, 3)?.unwrap_or(0),
         },
         "ENCOUNTER_START" => CombatEvent::EncounterStarted {
             encounter_id: number(&fields, 1)?,
             name: text(&fields, 2)?.to_owned(),
             difficulty_id: number(&fields, 3)?,
+            group_size: optional_number(&fields, 4)?.unwrap_or(0),
+            instance_id: optional_number(&fields, 5)?.unwrap_or(0),
         },
         "ENCOUNTER_END" => CombatEvent::EncounterEnded {
+            encounter_id: number(&fields, 1)?,
             difficulty_id: number(&fields, 3)?,
             success: number::<u8>(&fields, 5)? != 0,
         },
@@ -254,7 +270,8 @@ pub fn parse_line(
             winning_team_id: number(&fields, 1)?,
         },
         "COMBATANT_INFO" => {
-            let (team_id, spec_id) = if matches!(flavor, GameFlavor::Retail) {
+            // Forever logs the retail layout; its field 25 is a class id.
+            let (team_id, spec_id) = if matches!(flavor, GameFlavor::Retail | GameFlavor::Forever) {
                 (
                     Some(number(&fields, 2)?),
                     Some(number(&fields, 25)?).filter(|value| *value != 0),
@@ -351,12 +368,72 @@ pub fn parse_line(
         },
         _ => return Ok(None),
     };
+    let event = if flavor == GameFlavor::Forever {
+        with_forever_names(event)
+    } else {
+        event
+    };
 
     Ok(Some(ParsedEvent {
         flavor,
+        source: 0,
         occurred_at_ms,
         event,
     }))
+}
+
+/// Forever has no realms: a character is `First-Second-Ruleset-Region`
+/// (`Korvus-Pojkelius-Normal-EU`), shown as `Korvus Pojkelius`. Other names
+/// pass through unchanged.
+pub fn forever_unit_name(name: &str) -> Option<String> {
+    let parts: Vec<&str> = name.split('-').collect();
+    let [first, second, ruleset, region] = parts[..] else {
+        return None;
+    };
+    let is_region = region.len() == 2 && region.bytes().all(|byte| byte.is_ascii_uppercase());
+    let named = [first, second, ruleset].iter().all(|part| !part.is_empty());
+    (is_region && named).then(|| format!("{first} {second}"))
+}
+
+/// Every unit name in a Forever event in its display form.
+fn with_forever_names(mut event: CombatEvent) -> CombatEvent {
+    let names: Vec<&mut String> = match &mut event {
+        CombatEvent::PlayerObserved {
+            name, target_name, ..
+        } => vec![name, target_name],
+        CombatEvent::UnitDied { name, .. } => vec![name],
+        CombatEvent::Damage {
+            source_name,
+            dest_name,
+            ..
+        }
+        | CombatEvent::Heal {
+            source_name,
+            dest_name,
+            ..
+        }
+        | CombatEvent::Interrupt {
+            source_name,
+            dest_name,
+            ..
+        }
+        | CombatEvent::Dispel {
+            source_name,
+            dest_name,
+            ..
+        } => vec![source_name, dest_name],
+        CombatEvent::Support { dest_name, .. } => vec![dest_name],
+        CombatEvent::Summon { source_name, .. } | CombatEvent::BossCast { source_name, .. } => {
+            vec![source_name]
+        }
+        _ => Vec::new(),
+    };
+    for name in names {
+        if let Some(display) = forever_unit_name(name) {
+            *name = display;
+        }
+    }
+    event
 }
 
 const BASE_UNIT_FIELDS: usize = 8;
@@ -936,6 +1013,7 @@ mod tests {
         let golden = vec![
             CombatEvent::ZoneChanged {
                 zone_id: 2652,
+                zone_name: "The Stonevault".into(),
                 difficulty_id: 23,
             },
             CombatEvent::ChallengeStarted {
@@ -948,8 +1026,11 @@ mod tests {
                 encounter_id: 9999,
                 name: "Training Construct".into(),
                 difficulty_id: 8,
+                group_size: 5,
+                instance_id: 2652,
             },
             CombatEvent::EncounterEnded {
+                encounter_id: 9999,
                 difficulty_id: 8,
                 success: true,
             },
@@ -1040,6 +1121,7 @@ mod tests {
         let golden = vec![
             CombatEvent::ZoneChanged {
                 zone_id: 562,
+                zone_name: "Blade's Edge Arena".into(),
                 difficulty_id: 0,
             },
             CombatEvent::Combatant {
@@ -1068,6 +1150,7 @@ mod tests {
             },
             CombatEvent::ZoneChanged {
                 zone_id: 571,
+                zone_name: "Dalaran".into(),
                 difficulty_id: 0,
             },
         ];
@@ -1076,6 +1159,7 @@ mod tests {
             .enumerate()
             .map(|(index, event)| ParsedEvent {
                 flavor: GameFlavor::Classic,
+                source: 0,
                 occurred_at_ms: 1_792_147_484_182 + index as i64 * 1_000,
                 event,
             })
@@ -1106,6 +1190,8 @@ mod tests {
                 encounter_id: 2940,
                 name: "Clockwork Keeper".into(),
                 difficulty_id: 198,
+                group_size: 10,
+                instance_id: 90,
             },
             CombatEvent::Combatant {
                 guid: "Player-0-ERA".into(),
@@ -1132,6 +1218,7 @@ mod tests {
                 unconscious: false,
             },
             CombatEvent::EncounterEnded {
+                encounter_id: 2940,
                 difficulty_id: 198,
                 success: true,
             },
@@ -1149,6 +1236,7 @@ mod tests {
             .zip(timestamps)
             .map(|(event, occurred_at_ms)| ParsedEvent {
                 flavor: GameFlavor::Classic,
+                source: 0,
                 occurred_at_ms,
                 event,
             })
@@ -1666,6 +1754,38 @@ mod tests {
                 "4/9 19:27:13.200  SPELL_DAMAGE,Player-0-A,\"A\",0x511,0x0,Creature-0-B,\"B\",0x10a48,0x0,123,\"Smite\",0x2"
             ),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn forever_names_drop_ruleset_and_region_and_combatants_carry_class() {
+        let cast = "11/19/2026 20:40:11.9951  SPELL_CAST_SUCCESS,Player-6945-007DD76E,\"Korvus-Pojkelius-Normal-EU\",0x511,0x80000000,0000000000000000,nil,0x80000000,0x80000000,13033,\"Ice Barrier\",0x10";
+        let parsed = parse_line(GameFlavor::Forever, V22_CONTEXT, cast)
+            .unwrap()
+            .unwrap();
+        let CombatEvent::PlayerObserved { name, .. } = parsed.event else {
+            panic!("expected a cast");
+        };
+        assert_eq!(name, "Korvus Pojkelius");
+        assert_eq!(forever_unit_name("Hazzas"), None);
+        assert_eq!(forever_unit_name("Name-Realm-EU"), None);
+
+        let mut fields = vec!["0"; 26];
+        fields[0] = "COMBATANT_INFO";
+        fields[1] = "Player-6945-007DD76E";
+        fields[2] = "1";
+        fields[25] = "1482";
+        let line = format!("11/19/2026 20:40:10.6971  {},[]", fields.join(","));
+        let parsed = parse_line(GameFlavor::Forever, V22_CONTEXT, &line)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed.event,
+            CombatEvent::Combatant {
+                guid: "Player-6945-007DD76E".into(),
+                team_id: Some(1),
+                spec_id: Some(1482),
+            }
         );
     }
 }

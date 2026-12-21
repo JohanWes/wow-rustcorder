@@ -71,6 +71,9 @@ pub fn enabled_flavors(config: &Config) -> Vec<&'static str> {
     if config.flavors.era.enabled {
         flavors.push("Era");
     }
+    if config.flavors.forever.enabled {
+        flavors.push("Forever");
+    }
     flavors
 }
 
@@ -90,6 +93,7 @@ pub fn advanced_logging_warnings(snapshot: &AppSnapshot) -> Vec<String> {
                 "classic" => "Classic",
                 "classic_ptr" => "Classic PTR",
                 "era" => "Era",
+                "forever" => "Forever",
                 other => other,
             };
             format!("Advanced combat logging is off for {flavor}.")

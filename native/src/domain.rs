@@ -50,6 +50,8 @@ pub enum GameFlavor {
     /// Classic Era log source. Only used to tag parsed events and key per-flavour
     /// engine state; Era recordings store `Classic` in their metadata.
     Era,
+    /// WoW Forever, the level-60 progression client (`_forever_` folder).
+    Forever,
     Unknown(String),
 }
 
@@ -62,6 +64,8 @@ pub enum Category {
     Skirmish,
     SoloShuffle,
     MythicPlus,
+    /// One recording per boss in a Classic, Era or Forever dungeon.
+    Dungeons,
     Raids,
     Battlegrounds,
     Manual,
@@ -156,6 +160,7 @@ pub struct RoundSummary {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActivityDetails {
+    /// One boss encounter: a raid boss, or a dungeon boss in `Dungeons`.
     Raid {
         zone_id: Option<u32>,
         zone_name: Option<String>,
@@ -198,7 +203,7 @@ impl ActivityDetails {
     pub fn matches_category(&self, category: &Category) -> bool {
         matches!(
             (category, self),
-            (Category::Raids, Self::Raid { .. })
+            (Category::Raids | Category::Dungeons, Self::Raid { .. })
                 | (Category::MythicPlus, Self::Dungeon { .. })
                 | (
                     Category::TwoVTwo

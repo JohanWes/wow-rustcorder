@@ -53,6 +53,8 @@ pub struct Selection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
     Raid,
+    /// One dungeon boss pull (Dungeons (Classic)).
+    DungeonBoss,
     Dungeon,
     Pvp,
     Clip,
@@ -62,6 +64,7 @@ enum Family {
 fn family_of(category: &Category) -> Family {
     match category {
         Category::Raids => Family::Raid,
+        Category::Dungeons => Family::DungeonBoss,
         Category::MythicPlus => Family::Dungeon,
         Category::TwoVTwo
         | Category::ThreeVThree
@@ -344,7 +347,7 @@ fn category_fields(entry: &LibraryEntry, family: Family) -> CategoryFields {
                 pull: pull_number,
                 ..
             },
-            Family::Raid,
+            Family::Raid | Family::DungeonBoss,
         ) => {
             encounter = encounter_name.clone().unwrap_or_default();
             place = zone_name.clone().unwrap_or_default();
@@ -1352,6 +1355,23 @@ impl Inner {
                     |r| r.difficulty.clone(),
                     sort_by(|r| r.difficulty_order),
                 ));
+                columns.push(self.duration_column());
+                columns.push(self.date_column());
+            }
+            Family::DungeonBoss => {
+                columns.push(text_column(
+                    "Dungeon",
+                    true,
+                    |r| r.place.clone(),
+                    sort_by(|r| r.place.clone()),
+                ));
+                columns.push(text_column(
+                    "Encounter",
+                    true,
+                    |r| r.encounter.clone(),
+                    sort_by(|r| r.encounter.clone()),
+                ));
+                columns.push(result_column());
                 columns.push(self.duration_column());
                 columns.push(self.date_column());
             }

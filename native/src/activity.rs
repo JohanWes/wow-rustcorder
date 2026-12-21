@@ -4,16 +4,21 @@
 //!
 //! Translates timestamped parsed events into automatic-recording actions and
 //! recording metadata/timeline, using deterministic GTK-free state. One active
-//! automatic activity is retained per flavour (`Retail`, `Classic`, `Era`);
-//! PTR log sources share their base flavour's state.
+//! automatic activity is retained per flavour (`Retail`, `Classic`, `Era`,
+//! `Forever`); PTR log sources share their base flavour's state.
 //!
 //! - Era log sources apply the Era rules and write `Classic` as the metadata
 //!   flavour. `GameFlavor::Unknown` events are ignored.
+//! - Classic, Era and Forever record every boss pull on its own: raid bosses
+//!   as `Raids`, dungeon bosses as `Dungeons`, named after the last zone
+//!   entered. A pull that starts inside another (nested encounters) is
+//!   ignored, and leaving the instance abandons a pull that never ended.
+//! - Era battlegrounds and arenas follow the Classic rules.
 //! - Events that would corrupt state (e.g. `CHALLENGE_MODE_*` arriving over a
 //!   different in-flight category) are ignored.
 //! - On a failed `Begin`, the coordinator clears the active activity with
 //!   `force_end` and drops the emitted `Abandon` action.
-//! - The coordinator drives data-timeout force ends: retail 10 min, classic/era
+//! - The coordinator drives data-timeout force ends: retail/forever 10 min, classic/era
 //!   2 min without new log data, ending at last-data time.
 //! - `force_end` reuses the most recent config seen by `handle`, so the raid
 //!   minimum-duration discard still applies to force-ended raids.
@@ -36,8 +41,9 @@ use tables::{
     CURRENT_RETAIL_ENCOUNTERS, PartyType, arena_zone_name, battleground_name, classic_arena_name,
     classic_battleground_name, classic_class, classic_unique_aura, classic_unique_spec,
     difficulty_info, difficulty_order, dungeon_encounter_name, dungeon_name, dungeon_timers,
-    is_class_only, md5_hex, mop_challenge_mode_name, mop_challenge_mode_timers, raid_lookup,
-    raid_zone_id, retail_battleground_name, retail_unique_spec,
+    forever_battleground_name, instance_map_name, is_class_only, md5_hex, mop_challenge_mode_name,
+    mop_challenge_mode_timers, raid_lookup, raid_zone_id, retail_battleground_name,
+    retail_unique_spec,
 };
 pub(crate) use tables::{instance_name, raid_short_name};
 
@@ -154,6 +160,7 @@ pub struct ActivityEngine {
     retail: FlavorState,
     classic: FlavorState,
     era: FlavorState,
+    forever: FlavorState,
     finished: Vec<RecordingDraft>,
     config: Option<ActivitySettings>,
 }
@@ -167,6 +174,7 @@ impl ActivityEngine {
         self.config = Some(config.clone());
         let ParsedEvent {
             flavor,
+            source,
             occurred_at_ms,
             event,
         } = event;
@@ -174,19 +182,45 @@ impl ActivityEngine {
             GameFlavor::Retail => (&mut self.retail, Rules::Retail),
             GameFlavor::Classic => (&mut self.classic, Rules::Classic),
             GameFlavor::Era => (&mut self.era, Rules::Era),
+            GameFlavor::Forever => (&mut self.forever, Rules::Forever),
             GameFlavor::Unknown(_) => return Vec::new(),
         };
         let mut actions = Vec::new();
-        handle_event(
-            state,
-            rules,
-            &event,
-            occurred_at_ms,
-            config,
-            &mut self.finished,
-            &mut actions,
-        );
+        let finished_before = self.finished.len();
+        state.switch_source(source);
+        note_context(state, rules, &event);
+        if state.accepts(source, occurred_at_ms) {
+            let was_active = state.active.is_some();
+            handle_event(
+                state,
+                rules,
+                &event,
+                occurred_at_ms,
+                config,
+                &mut self.finished,
+                &mut actions,
+            );
+            if state.active.is_some() {
+                state.active_source = source;
+            } else if was_active {
+                state.last_end = Some((source, occurred_at_ms));
+            }
+        }
+        tag_source(&flavor, &mut actions, &mut self.finished[finished_before..]);
         actions
+    }
+
+    /// Whether an event from this flavour's log file `source` belongs to its
+    /// active activity, or could start one.
+    pub fn accepts(&self, flavor: &GameFlavor, source: u32, occurred_at_ms: i64) -> bool {
+        let state = match flavor {
+            GameFlavor::Retail => &self.retail,
+            GameFlavor::Classic => &self.classic,
+            GameFlavor::Era => &self.era,
+            GameFlavor::Forever => &self.forever,
+            GameFlavor::Unknown(_) => return false,
+        };
+        state.accepts(source, occurred_at_ms)
     }
 
     /// Force-end the flavour's active automatic activity. Returns no action
@@ -196,6 +230,7 @@ impl ActivityEngine {
             GameFlavor::Retail => &mut self.retail,
             GameFlavor::Classic => &mut self.classic,
             GameFlavor::Era => &mut self.era,
+            GameFlavor::Forever => &mut self.forever,
             GameFlavor::Unknown(_) => return Vec::new(),
         };
         let Some(active) = state.active.take() else {
@@ -203,6 +238,7 @@ impl ActivityEngine {
         };
         let config = self.config.clone().unwrap_or_default();
         let mut actions = Vec::new();
+        let finished_before = self.finished.len();
         finish(
             active,
             occurred_at_ms,
@@ -211,6 +247,7 @@ impl ActivityEngine {
             &mut self.finished,
             &mut actions,
         );
+        tag_source(&flavor, &mut actions, &mut self.finished[finished_before..]);
         actions
     }
 
@@ -221,16 +258,87 @@ impl ActivityEngine {
     }
 }
 
+/// Era activities run on Classic metadata, but their drafts carry `Era` so
+/// the coordinator's force end, data timeout and drop reach the Era state.
+/// Storage records them as Classic.
+fn tag_source(
+    flavor: &GameFlavor,
+    actions: &mut [ActivityAction],
+    finished: &mut [RecordingDraft],
+) {
+    if *flavor != GameFlavor::Era {
+        return;
+    }
+    for action in actions {
+        if let ActivityAction::Begin { draft } = action {
+            draft.flavor = GameFlavor::Era;
+        }
+    }
+    for draft in finished {
+        draft.flavor = GameFlavor::Era;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rules {
     Retail,
     Classic,
     Era,
+    Forever,
 }
 
+/// Several WoW clients can log into one folder: each log file (`source`)
+/// keeps its own zone and player, the file that started the active activity
+/// owns it, and the other files' view of the same fight is skipped.
 #[derive(Default)]
 struct FlavorState {
     active: Option<ActiveActivity>,
+    /// The log file the active activity is read from.
+    active_source: u32,
+    /// The file and log time the last activity ended at: other files'
+    /// events up to then describe the same fight.
+    last_end: Option<(u32, i64)>,
+    /// The log file `zone` and `me` belong to; the other files' are kept
+    /// in `other_sources`.
+    source: u32,
+    other_sources: HashMap<u32, SourceContext>,
+    /// The last `ZONE_CHANGE`'s map id and name.
+    zone: Option<(u32, String)>,
+    /// GUID and name of the logging player, from any earlier event of theirs
+    /// (all but Retail): a farm pull can end before they appear in it.
+    me: Option<(String, String)>,
+}
+
+#[derive(Default)]
+struct SourceContext {
+    zone: Option<(u32, String)>,
+    me: Option<(String, String)>,
+}
+
+impl FlavorState {
+    fn switch_source(&mut self, source: u32) {
+        if self.source == source {
+            return;
+        }
+        let current = SourceContext {
+            zone: self.zone.take(),
+            me: self.me.take(),
+        };
+        self.other_sources.insert(self.source, current);
+        let next = self.other_sources.remove(&source).unwrap_or_default();
+        self.zone = next.zone;
+        self.me = next.me;
+        self.source = source;
+    }
+
+    /// Whether an event from `source` may drive this flavour's activity.
+    fn accepts(&self, source: u32, at_ms: i64) -> bool {
+        match (&self.active, self.last_end) {
+            (Some(_), _) => self.active_source == source,
+            (None, Some((owner, end))) => owner == source || at_ms > end,
+            (None, None) => true,
+        }
+    }
 }
 
 struct ActiveActivity {
@@ -281,6 +389,8 @@ enum ActiveKind {
 struct RaidState {
     encounter_id: u32,
     encounter_name: String,
+    /// The zone the pull started in, naming encounters the raid table lacks.
+    zone: Option<(u32, String)>,
     difficulty_id: u32,
     current_hp: u64,
     max_hp: u64,
@@ -404,6 +514,34 @@ enum EndKind {
     Abandon,
 }
 
+/// Remember the log file's zone and player, even from events that cannot
+/// drive the activity.
+fn note_context(state: &mut FlavorState, rules: Rules, event: &CombatEvent) {
+    match event {
+        CombatEvent::PlayerObserved {
+            guid, name, flags, ..
+        } if rules != Rules::Retail
+            && guid != EMPTY_GUID
+            && is_unit_player(*flags)
+            && is_unit_self(*flags)
+            && state.me.as_ref().is_none_or(|(me, _)| me != guid) =>
+        {
+            state.me = Some((guid.clone(), name.clone()));
+        }
+        CombatEvent::ZoneChanged {
+            zone_id, zone_name, ..
+        } => {
+            // Classic has logged an instance as map 0: keep the id seen before.
+            let known_id = match &state.zone {
+                Some((id, name)) if *zone_id == 0 && name == zone_name => *id,
+                _ => *zone_id,
+            };
+            state.zone = (!zone_name.is_empty()).then(|| (known_id, zone_name.clone()));
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_event(
     state: &mut FlavorState,
@@ -417,6 +555,7 @@ fn handle_event(
     match event {
         CombatEvent::ZoneChanged {
             zone_id,
+            zone_name,
             difficulty_id,
         } => {
             if rules == Rules::Retail
@@ -427,29 +566,36 @@ fn handle_event(
                 handle_challenge_end(state, rules, false, 0, at_ms, config, finished, actions);
                 return;
             }
-            handle_zone_change(state, rules, *zone_id, at_ms, config, finished, actions);
+            handle_zone_change(
+                state, rules, *zone_id, zone_name, at_ms, config, finished, actions,
+            );
         }
         CombatEvent::EncounterStarted {
             encounter_id,
             name,
             difficulty_id,
+            group_size,
+            instance_id,
         } => handle_encounter_start(
             state,
             rules,
             *encounter_id,
             name,
             *difficulty_id,
+            (*group_size, *instance_id),
             at_ms,
             config,
             finished,
             actions,
         ),
         CombatEvent::EncounterEnded {
+            encounter_id,
             difficulty_id,
             success,
         } => handle_encounter_end(
             state,
             rules,
+            *encounter_id,
             *difficulty_id,
             *success,
             at_ms,
@@ -560,7 +706,7 @@ fn handle_event(
             // Boss HP keeps flowing from the same event: destination HP is
             // only set when the advanced block identified the destination.
             if let (Some(current), Some(maximum)) = (dest_current_hp, dest_max_hp) {
-                handle_boss_health(state, rules, dest_name, *current, *maximum);
+                handle_boss_health(state, rules, dest_name, *dest_flags, *current, *maximum);
             }
             if let Some(active) = state.active.as_mut() {
                 if is_player_controlled_friendly(*source_flags)
@@ -713,6 +859,7 @@ fn allow_record(config: &ActivitySettings, category: &Category) -> bool {
         Category::Skirmish => config.record_skirmish,
         Category::SoloShuffle => config.record_solo_shuffle,
         Category::MythicPlus => config.record_dungeons,
+        Category::Dungeons => config.record_classic_dungeons,
         Category::Raids => config.record_raids,
         Category::Battlegrounds => config.record_battlegrounds,
         _ => false,
@@ -756,8 +903,8 @@ fn draft_for(active: &ActiveActivity) -> RecordingDraft {
 fn initial_details(active: &ActiveActivity) -> ActivityDetails {
     match &active.kind {
         ActiveKind::Raid(raid) => ActivityDetails::Raid {
-            zone_id: Some(raid_zone_id(raid.encounter_id)),
-            zone_name: Some(raid_lookup(raid.encounter_id).short_name.to_string()),
+            zone_id: Some(encounter_zone(active, raid).0),
+            zone_name: Some(encounter_zone(active, raid).1),
             encounter_id: Some(raid.encounter_id),
             encounter_name: Some(raid.encounter_name.clone()),
             difficulty_id: Some(raid.difficulty_id),
@@ -794,6 +941,22 @@ fn initial_details(active: &ActiveActivity) -> ActivityDetails {
             rounds_played: None,
             rounds: Vec::new(),
         },
+    }
+}
+
+/// Zone id and short name of an encounter's instance: the raid table's, else
+/// the zone the pull started in.
+fn encounter_zone(active: &ActiveActivity, raid: &RaidState) -> (u32, String) {
+    let lookup = raid_lookup(raid.encounter_id);
+    match (lookup.name, &raid.zone) {
+        ("Unknown Raid", Some((zone_id, zone))) => (*zone_id, zone.clone()),
+        ("Unknown Raid", None) if active.category == Category::Dungeons => {
+            (0, "Unknown Dungeon".to_string())
+        }
+        _ => (
+            raid_zone_id(raid.encounter_id),
+            lookup.short_name.to_string(),
+        ),
     }
 }
 
@@ -911,83 +1074,132 @@ fn handle_encounter_start(
     encounter_id: u32,
     name: &str,
     difficulty_id: u32,
+    (group_size, instance_id): (u32, u32),
     at_ms: i64,
     config: &ActivitySettings,
     finished: &mut Vec<RecordingDraft>,
     actions: &mut Vec<ActivityAction>,
 ) {
-    if rules == Rules::Retail {
-        // The difficulty covers dungeon bosses the table has no name for.
-        let known_dungeon = dungeon_encounter_name(encounter_id).is_some()
-            || difficulty_info(difficulty_id).is_some_and(|info| info.party == PartyType::Party);
-        if state.active.is_none() && known_dungeon {
-            // Regular dungeon, or a Mythic+ below the recording threshold.
-            return;
-        }
-        if state.active.is_some() && !known_dungeon {
-            // Active Mythic+ but not a dungeon encounter: abandon it and start
-            // the raid encounter (abandoned key into raid pull).
-            let active = state.active.take().expect("checked above");
-            finish(active, at_ms, EndKind::Abandon, config, finished, actions);
-        }
+    if rules != Rules::Retail {
         if state.active.is_none() {
-            if config.current_raid_only && !CURRENT_RETAIL_ENCOUNTERS.contains(&encounter_id) {
-                return;
-            }
-            let Some(info) = difficulty_info(difficulty_id) else {
-                return;
-            };
-            let Some(actual) = info.order() else {
-                return;
-            };
-            if actual < difficulty_order(&config.min_raid_difficulty) {
-                return;
-            }
-            start_raid(
+            start_boss_pull(
                 state,
                 rules,
                 encounter_id,
                 name,
                 difficulty_id,
+                (group_size, instance_id),
                 at_ms,
                 config,
                 actions,
             );
-            return;
         }
-        let active = state.active.as_mut().expect("checked above");
-        if !matches!(active.kind, ActiveKind::Challenge(_)) {
-            return;
-        }
-        // Mythic+ boss encounter segment: close the open segment, then push a
-        // boss segment labelled with the encounter name. The meter fight is
-        // cut at the same transition.
-        close_open_segment(active, at_ms);
-        let label = dungeon_encounter_name(encounter_id)
-            .unwrap_or(name)
-            .to_string();
-        if let ActiveKind::Challenge(challenge) = &mut active.kind {
-            challenge.segments.push(CmSegment {
-                kind: TimelineKind::Encounter,
-                start_ms: at_ms,
-                end_ms: None,
-                label: Some(label.clone()),
-                result: None,
-            });
-        }
-        active.meter.cut(at_ms, label);
         return;
     }
+    // The difficulty covers dungeon bosses the table has no name for.
+    let known_dungeon = dungeon_encounter_name(encounter_id).is_some()
+        || difficulty_info(difficulty_id).is_some_and(|info| info.party == PartyType::Party);
+    if state.active.is_none() && known_dungeon {
+        // Regular dungeon, or a Mythic+ below the recording threshold.
+        return;
+    }
+    if state.active.is_some() && !known_dungeon {
+        // Active Mythic+ but not a dungeon encounter: abandon it and start
+        // the raid encounter (abandoned key into raid pull).
+        let active = state.active.take().expect("checked above");
+        finish(active, at_ms, EndKind::Abandon, config, finished, actions);
+    }
+    if state.active.is_none() {
+        if config.current_raid_only && !CURRENT_RETAIL_ENCOUNTERS.contains(&encounter_id) {
+            return;
+        }
+        let Some(info) = difficulty_info(difficulty_id) else {
+            return;
+        };
+        let Some(actual) = info.order() else {
+            return;
+        };
+        if actual < difficulty_order(&config.min_raid_difficulty) {
+            return;
+        }
+        start_raid(
+            state,
+            encounter_id,
+            name,
+            difficulty_id,
+            at_ms,
+            config,
+            actions,
+        );
+        return;
+    }
+    let active = state.active.as_mut().expect("checked above");
+    if !matches!(active.kind, ActiveKind::Challenge(_)) {
+        return;
+    }
+    // Mythic+ boss encounter segment: close the open segment, then push a
+    // boss segment labelled with the encounter name. The meter fight is
+    // cut at the same transition.
+    close_open_segment(active, at_ms);
+    let label = dungeon_encounter_name(encounter_id)
+        .unwrap_or(name)
+        .to_string();
+    if let ActiveKind::Challenge(challenge) = &mut active.kind {
+        challenge.segments.push(CmSegment {
+            kind: TimelineKind::Encounter,
+            start_ms: at_ms,
+            end_ms: None,
+            label: Some(label.clone()),
+            result: None,
+        });
+    }
+    active.meter.cut(at_ms, label);
+}
 
-    // Classic/Era base handler.
-    if state.active.is_some() {
+/// Classic, Era and Forever record every boss: raid bosses as raids, dungeon
+/// bosses as dungeons. A difficulty the table lacks goes by the group size.
+/// Challenge-mode bosses belong to their challenge-mode recording.
+#[allow(clippy::too_many_arguments)]
+fn start_boss_pull(
+    state: &mut FlavorState,
+    rules: Rules,
+    encounter_id: u32,
+    name: &str,
+    difficulty_id: u32,
+    (group_size, instance_id): (u32, u32),
+    at_ms: i64,
+    config: &ActivitySettings,
+    actions: &mut Vec<ActivityAction>,
+) {
+    if difficulty_id == KEYSTONE_DIFFICULTY_ID {
         return;
     }
-    start_raid(
+    let category = match difficulty_info(difficulty_id).map(|info| info.party) {
+        Some(PartyType::Raid) => Category::Raids,
+        Some(PartyType::Party) => Category::Dungeons,
+        Some(_) => return,
+        None if group_size > 5 => Category::Raids,
+        None if group_size == 5 => Category::Dungeons,
+        None => return,
+    };
+    // Era activities record the Classic flavour.
+    let flavor = match rules {
+        Rules::Forever => GameFlavor::Forever,
+        _ => GameFlavor::Classic,
+    };
+    // The zone entered names the instance; started mid-run (or with the
+    // zone line missed), the encounter's own map id does.
+    let zone = match &state.zone {
+        Some((id, _)) if *id == instance_id || instance_id == 0 => state.zone.clone(),
+        other => instance_map_name(instance_id)
+            .map(|name| (instance_id, name.to_string()))
+            .or_else(|| other.clone()),
+    };
+    begin_encounter(
         state,
-        rules,
-        encounter_id,
-        name,
+        category,
+        flavor,
+        (encounter_id, name, zone),
         difficulty_id,
         at_ms,
         config,
@@ -998,7 +1210,6 @@ fn handle_encounter_start(
 #[allow(clippy::too_many_arguments)]
 fn start_raid(
     state: &mut FlavorState,
-    rules: Rules,
     encounter_id: u32,
     name: &str,
     difficulty_id: u32,
@@ -1012,18 +1223,37 @@ fn start_raid(
     if info.party != PartyType::Raid {
         return;
     }
-    // Era activities record the Classic flavour.
-    let flavor = match rules {
-        Rules::Retail => GameFlavor::Retail,
-        Rules::Classic | Rules::Era => GameFlavor::Classic,
-    };
+    let zone = state.zone.clone();
+    begin_encounter(
+        state,
+        Category::Raids,
+        GameFlavor::Retail,
+        (encounter_id, name, zone),
+        difficulty_id,
+        at_ms,
+        config,
+        actions,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_encounter(
+    state: &mut FlavorState,
+    category: Category,
+    flavor: GameFlavor,
+    (encounter_id, name, zone): (u32, &str, Option<(u32, String)>),
+    difficulty_id: u32,
+    at_ms: i64,
+    config: &ActivitySettings,
+    actions: &mut Vec<ActivityAction>,
+) {
     let (boss_unit_name, boss_unit_active) = match encounter_id {
         BELOREN_ENCOUNTER_ID => (BELOREN_UNIT_NAME, false),
         ALLERIA_ENCOUNTER_ID => (ALLERIA_UNIT_NAME, true),
         _ => ("", true),
     };
     let active = ActiveActivity::new(
-        Category::Raids,
+        category,
         flavor,
         at_ms,
         RAID_DEFAULT_OVERRUN_MS,
@@ -1031,6 +1261,7 @@ fn start_raid(
         ActiveKind::Raid(RaidState {
             encounter_id,
             encounter_name: name.to_string(),
+            zone,
             difficulty_id,
             current_hp: 1,
             max_hp: 1,
@@ -1045,6 +1276,7 @@ fn start_raid(
 fn handle_encounter_end(
     state: &mut FlavorState,
     rules: Rules,
+    encounter_id: u32,
     difficulty_id: u32,
     success: bool,
     at_ms: i64,
@@ -1076,14 +1308,26 @@ fn handle_encounter_end(
         active.meter.cut_to_trash(at_ms);
         return;
     }
-    let Some(info) = difficulty_info(difficulty_id) else {
-        return;
-    };
-    if info.party != PartyType::Raid {
-        return;
+    if rules != Rules::Retail {
+        // Only the pull's own end: a nested encounter ends inside it.
+        if !matches!(&active.kind, ActiveKind::Raid(raid) if raid.encounter_id == encounter_id) {
+            return;
+        }
+    } else {
+        let Some(info) = difficulty_info(difficulty_id) else {
+            return;
+        };
+        if info.party != PartyType::Raid {
+            return;
+        }
     }
     if success {
-        active.overrun_ms = u64::from(config.raid_overrun_seconds) * 1_000;
+        let seconds = if active.category == Category::Dungeons {
+            config.dungeon_overrun_seconds
+        } else {
+            config.raid_overrun_seconds
+        };
+        active.overrun_ms = u64::from(seconds) * 1_000;
     }
     let outcome = win_loss(success);
     let active = state.active.take().expect("checked above");
@@ -1146,7 +1390,7 @@ fn handle_challenge_start(
     config: &ActivitySettings,
     actions: &mut Vec<ActivityAction>,
 ) {
-    if rules == Rules::Era {
+    if matches!(rules, Rules::Era | Rules::Forever) {
         return;
     }
     if state.active.is_some() {
@@ -1169,7 +1413,7 @@ fn handle_challenge_start(
                 return;
             }
         }
-        Rules::Era => return,
+        Rules::Era | Rules::Forever => return,
     }
     let flavor = match rules {
         Rules::Retail => GameFlavor::Retail,
@@ -1226,7 +1470,7 @@ fn handle_challenge_end(
     finished: &mut Vec<RecordingDraft>,
     actions: &mut Vec<ActivityAction>,
 ) {
-    if rules == Rules::Era {
+    if matches!(rules, Rules::Era | Rules::Forever) {
         return;
     }
     let Some(active) = state.active.as_mut() else {
@@ -1423,10 +1667,12 @@ fn arena_result(active: &ActiveActivity, winning_team_id: u32) -> bool {
         .is_some_and(|team| u32::from(team) == winning_team_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_zone_change(
     state: &mut FlavorState,
     rules: Rules,
     zone_id: u32,
+    zone_name: &str,
     at_ms: i64,
     config: &ActivitySettings,
     finished: &mut Vec<RecordingDraft>,
@@ -1434,9 +1680,11 @@ fn handle_zone_change(
 ) {
     match rules {
         Rules::Retail => retail_zone_change(state, zone_id, at_ms, config, finished, actions),
-        Rules::Classic => classic_zone_change(state, zone_id, at_ms, config, finished, actions),
-        // The Era handler does not subscribe to zone changes.
-        Rules::Era => {}
+        Rules::Classic | Rules::Era | Rules::Forever => {
+            classic_zone_change(
+                state, rules, zone_id, zone_name, at_ms, config, finished, actions,
+            );
+        }
     }
 }
 
@@ -1488,14 +1736,39 @@ fn retail_zone_change(
     }
 }
 
+/// Classic and Era battlegrounds and arenas, Forever battlegrounds, and
+/// leaving the instance of a boss pull that never logged its end.
+#[allow(clippy::too_many_arguments)]
 fn classic_zone_change(
     state: &mut FlavorState,
+    rules: Rules,
     zone_id: u32,
+    zone_name: &str,
     at_ms: i64,
     config: &ActivitySettings,
     finished: &mut Vec<RecordingDraft>,
     actions: &mut Vec<ActivityAction>,
 ) {
+    // The name must change too: Classic has logged an instance as map 0,
+    // which is also Eastern Kingdoms. Entering PvP always leaves.
+    let pvp_zone = match rules {
+        Rules::Forever => forever_battleground_name(zone_id).is_some(),
+        _ => classic_battleground_name(zone_id).is_some() || classic_arena_name(zone_id).is_some(),
+    };
+    let left_pull = match state.active.as_ref().map(|active| &active.kind) {
+        Some(ActiveKind::Raid(raid)) => {
+            pvp_zone
+                || raid
+                    .zone
+                    .as_ref()
+                    .is_some_and(|(id, name)| (*id != zone_id || zone_id == 0) && name != zone_name)
+        }
+        _ => false,
+    };
+    if left_pull {
+        let active = state.active.take().expect("checked above");
+        finish(active, at_ms, EndKind::Abandon, config, finished, actions);
+    }
     if let Some(active_ref) = state.active.as_ref() {
         let activity_zone = active_zone_id(active_ref).unwrap_or(0);
         if matches!(
@@ -1507,7 +1780,11 @@ fn classic_zone_change(
         }
         return;
     }
-    if classic_battleground_name(zone_id).is_some() {
+    if rules == Rules::Forever {
+        if forever_battleground_name(zone_id).is_some() {
+            start_battleground(state, zone_id, GameFlavor::Forever, at_ms, config, actions);
+        }
+    } else if classic_battleground_name(zone_id).is_some() {
         start_battleground(state, zone_id, GameFlavor::Classic, at_ms, config, actions);
     } else if classic_arena_name(zone_id).is_some() {
         // Classic arenas start as 2v2; the roster size adjusts the category.
@@ -1598,6 +1875,7 @@ fn handle_combatant_info(
     let Some(active) = state.active.as_mut() else {
         return;
     };
+    let rules = pvp_rules(rules, active);
     match rules {
         Rules::Retail => {
             let target = roster_mut(active).0;
@@ -1632,8 +1910,50 @@ fn handle_combatant_info(
                 ..CombatantState::default()
             });
         }
+        Rules::Forever => {
+            // Keep a name already seen.
+            let target = roster_mut(active).0;
+            let mut combatant = target.get(guid).cloned().unwrap_or_else(|| CombatantState {
+                guid: guid.to_string(),
+                ..CombatantState::default()
+            });
+            combatant.team_id = team_id;
+            combatant.spec_id = spec_id;
+            target.upsert(combatant);
+        }
+    }
+    if rules != Rules::Retail
+        && matches!(active.kind, ActiveKind::Raid(_))
+        && let Some((_, name)) = state.me.as_ref().filter(|(me, _)| me == guid)
+    {
+        // The logging player, named from an earlier event: a boss pull can
+        // end before they show up in it.
+        let (target, player_guid) = roster_mut(active);
+        if let Some(position) = target.index.get(guid).copied()
+            && target.entries[position].name.is_none()
+        {
+            let (name, realm, region) = ambiguate(name);
+            let combatant = &mut target.entries[position];
+            combatant.name = Some(name);
+            combatant.realm = realm;
+            combatant.region = region;
+            player_guid.get_or_insert_with(|| guid.to_string());
+        }
     }
     update_arena_category(active);
+}
+
+/// Era battlegrounds and arenas take the Classic rules.
+fn pvp_rules(rules: Rules, active: &ActiveActivity) -> Rules {
+    let pvp = matches!(
+        active.kind,
+        ActiveKind::Arena(_) | ActiveKind::Battleground { .. }
+    );
+    if rules == Rules::Era && pvp {
+        Rules::Classic
+    } else {
+        rules
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1705,8 +2025,8 @@ fn handle_player_observed(
         kind,
         PlayerObservationKind::CastSucceeded | PlayerObservationKind::AuraApplied
     ) {
-        match rules {
-            Rules::Retail => {
+        match pvp_rules(rules, active) {
+            Rules::Retail | Rules::Forever => {
                 if kind == PlayerObservationKind::CastSucceeded
                     && let ActiveKind::Raid(raid) = &mut active.kind
                 {
@@ -1718,6 +2038,7 @@ fn handle_player_observed(
                 let index =
                     process_combatant(combatants, player_guid, guid, name, flags, allow_new);
                 if kind == PlayerObservationKind::CastSucceeded
+                    && rules == Rules::Retail
                     && matches!(active.kind, ActiveKind::Battleground { .. })
                     && let Some(combatant) =
                         index.and_then(|i| roster_mut(active).0.entries.get_mut(i))
@@ -1762,7 +2083,9 @@ fn handle_player_observed(
             }
             Rules::Era => {
                 let (combatants, player_guid) = roster_mut(active);
-                let index = process_combatant(combatants, player_guid, guid, name, flags, false);
+                let allow_new = is_unit_self(flags);
+                let index =
+                    process_combatant(combatants, player_guid, guid, name, flags, allow_new);
                 if kind == PlayerObservationKind::CastSucceeded
                     && let Some(combatant) =
                         index.and_then(|i| roster_mut(active).0.entries.get_mut(i))
@@ -1924,7 +2247,7 @@ fn handle_unit_died(
         None,
     ));
 
-    if rules == Rules::Classic && matches!(active.kind, ActiveKind::Arena(_)) {
+    if pvp_rules(rules, active) == Rules::Classic && matches!(active.kind, ActiveKind::Arena(_)) {
         process_classic_arena_death(state, at_ms, config, finished, actions);
     }
 }
@@ -1963,12 +2286,10 @@ fn handle_boss_health(
     state: &mut FlavorState,
     rules: Rules,
     name: &str,
+    flags: u64,
     current: u64,
     maximum: u64,
 ) {
-    if rules != Rules::Retail {
-        return;
-    }
     let Some(active) = state.active.as_mut() else {
         return;
     };
@@ -1987,7 +2308,13 @@ fn handle_boss_health(
         return;
     }
     // Below 100M max HP the unit is assumed not to be a boss (retail only).
-    if maximum < MIN_RETAIL_BOSS_HP {
+    // Classic-family bosses are far smaller: any hostile unit no player
+    // controls counts, and the boss is the one with the most HP.
+    let not_boss = match rules {
+        Rules::Retail => maximum < MIN_RETAIL_BOSS_HP,
+        _ => flags & CONTROL_PLAYER != 0 || is_unit_friendly(flags),
+    };
+    if not_boss {
         return;
     }
     if maximum < raid.max_hp {
@@ -2059,9 +2386,12 @@ fn finish(
             id,
             reason: DiscardReason::IncompleteMetadata,
         }
-    } else if draft.category == Category::Raids
-        && (draft.duration_ms.unwrap_or_default() as i64)
-            < i64::from(config.min_raid_duration_seconds) * 1_000
+    } else if (draft.duration_ms.unwrap_or_default() as i64)
+        < match draft.category {
+            Category::Raids => i64::from(config.min_raid_duration_seconds) * 1_000,
+            Category::Dungeons => i64::from(config.min_classic_dungeon_duration_seconds) * 1_000,
+            _ => 0,
+        }
     {
         ActivityAction::Discard {
             id,
@@ -2151,7 +2481,7 @@ fn build_draft(active: ActiveActivity, outcome: Outcome, ended_at_ms: i64) -> Re
     let combatants = combatant_summaries(&active);
     let activity_hash = activity_hash(&active, outcome);
     let title = title_for(&active, outcome, player.as_ref());
-    let details = build_details(&active);
+    let details = build_details(&active, outcome);
     let mut timeline = active.timeline.clone();
     timeline.sort_by_key(|item| item.start_ms());
     // Draining resolves pet ownership and bounds rows; unlabelled fights
@@ -2198,10 +2528,14 @@ fn combatant_names(active: &ActiveActivity) -> HashMap<String, String> {
         .collect()
 }
 
-fn build_details(active: &ActiveActivity) -> ActivityDetails {
+fn build_details(active: &ActiveActivity, outcome: Outcome) -> ActivityDetails {
     match &active.kind {
         ActiveKind::Raid(raid) => {
-            let boss_percent = if raid.max_hp == 0 {
+            // A Classic-family kill is 0%: its killing blow may log no
+            // health reading. Retail keeps upstream's metadata.
+            let boss_percent = if outcome == Outcome::Win && active.flavor != GameFlavor::Retail {
+                0
+            } else if raid.max_hp == 0 {
                 100
             } else {
                 ((100.0 * raid.current_hp as f64) / raid.max_hp as f64)
@@ -2209,8 +2543,8 @@ fn build_details(active: &ActiveActivity) -> ActivityDetails {
                     .min(100.0) as u8
             };
             ActivityDetails::Raid {
-                zone_id: Some(raid_zone_id(raid.encounter_id)),
-                zone_name: Some(raid_lookup(raid.encounter_id).short_name.to_string()),
+                zone_id: Some(encounter_zone(active, raid).0),
+                zone_name: Some(encounter_zone(active, raid).1),
                 encounter_id: Some(raid.encounter_id),
                 encounter_name: Some(raid.encounter_name.clone()),
                 difficulty_id: Some(raid.difficulty_id),
@@ -2306,18 +2640,22 @@ fn title_for(active: &ActiveActivity, outcome: Outcome, player: Option<&PlayerSu
         ActiveKind::Raid(raid) => {
             let lookup = raid_lookup(raid.encounter_id);
             let difficulty = difficulty_info(raid.difficulty_id)
-                .map(|info| info.short)
-                .unwrap_or("");
+                .map(|info| format!(" [{}]", info.short))
+                .unwrap_or_default();
             let result_text = if outcome == Outcome::Win {
                 "Kill"
             } else {
                 "Wipe"
             };
-            let encounter = format!("{} [{}] ({})", raid.encounter_name, difficulty, result_text);
-            if lookup.name == "Unknown Raid" {
+            let encounter = format!("{}{} ({})", raid.encounter_name, difficulty, result_text);
+            let instance = match (lookup.name, &raid.zone) {
+                ("Unknown Raid", Some((_, zone))) => zone.as_str(),
+                (name, _) => name,
+            };
+            if instance == "Unknown Raid" {
                 encounter
             } else {
-                format!("{}, {}", lookup.name, encounter)
+                format!("{}, {}", instance, encounter)
             }
         }
         ActiveKind::Challenge(challenge) => {
@@ -2375,6 +2713,7 @@ fn activity_hash(active: &ActiveActivity, outcome: Outcome) -> String {
     let category = category_hash_name(&active.category);
     let flavor = match active.flavor {
         GameFlavor::Retail => "Retail",
+        GameFlavor::Forever => "Forever",
         _ => "Classic",
     };
     let result = match outcome {
@@ -2401,6 +2740,7 @@ fn category_hash_name(category: &Category) -> &'static str {
         Category::Skirmish => "Skirmish",
         Category::SoloShuffle => "Solo Shuffle",
         Category::MythicPlus => "Mythic+",
+        Category::Dungeons => "Dungeons",
         Category::Raids => "Raids",
         Category::Battlegrounds => "Battlegrounds",
         Category::Manual => "Manual",
@@ -2463,6 +2803,7 @@ mod tests {
             self.engine.handle(
                 ParsedEvent {
                     flavor: self.flavor.clone(),
+                    source: 0,
                     occurred_at_ms: at_ms,
                     event,
                 },
@@ -2483,6 +2824,7 @@ mod tests {
             let state = match self.flavor {
                 GameFlavor::Retail => &self.engine.retail,
                 GameFlavor::Classic => &self.engine.classic,
+                GameFlavor::Forever => &self.engine.forever,
                 _ => &self.engine.era,
             };
             state
@@ -2497,11 +2839,23 @@ mod tests {
             encounter_id,
             name: name.to_string(),
             difficulty_id,
+            group_size: 20,
+            instance_id: 0,
         }
     }
 
     fn encounter_end(difficulty_id: u32, success: bool) -> CombatEvent {
         CombatEvent::EncounterEnded {
+            encounter_id: 0,
+            difficulty_id,
+            success,
+        }
+    }
+
+    /// Non-retail pulls end only on their own encounter's end.
+    fn encounter_end_for(encounter_id: u32, difficulty_id: u32, success: bool) -> CombatEvent {
+        CombatEvent::EncounterEnded {
+            encounter_id,
             difficulty_id,
             success,
         }
@@ -2936,6 +3290,7 @@ mod tests {
     fn retail_key_ends_on_coming_back_to_a_reset_dungeon() {
         let zone = |zone_id, difficulty_id| CombatEvent::ZoneChanged {
             zone_id,
+            zone_name: String::new(),
             difficulty_id,
         };
         let mut engine = Engine::new(GameFlavor::Retail);
@@ -2986,6 +3341,8 @@ mod tests {
                 encounter_id: 4_000_000,
                 name: "New Boss".to_string(),
                 difficulty_id: KEYSTONE_DIFFICULTY_ID,
+                group_size: 5,
+                instance_id: 0,
             },
         );
         assert!(pull.is_empty(), "the key was ended: {pull:?}");
@@ -3128,6 +3485,7 @@ mod tests {
             0,
             CombatEvent::ZoneChanged {
                 zone_id: 30,
+                zone_name: String::new(),
                 difficulty_id: 0,
             },
         );
@@ -3152,6 +3510,7 @@ mod tests {
             600_000,
             CombatEvent::ZoneChanged {
                 zone_id: 1,
+                zone_name: String::new(),
                 difficulty_id: 0,
             },
         );
@@ -3181,7 +3540,7 @@ mod tests {
             200,
             cast("Player-1-A", "Alpha-Realm", SELF_FLAGS, "Mortal Strike"),
         );
-        let end = engine.feed(60_000, encounter_end(9, true));
+        let end = engine.feed(60_000, encounter_end_for(1107, 9, true));
         assert_eq!(end, vec![ActivityAction::Complete { id: id.clone() }]);
         let finished = engine.take_finished(&id).unwrap();
         assert_eq!(finished.outcome, Some(Outcome::Win));
@@ -3213,7 +3572,7 @@ mod tests {
         );
         engine.feed(300, cast("Player-1-A", "Alpha-Realm", SELF_FLAGS, "Jab"));
         assert_eq!(spec(&engine), Some(268));
-        engine.feed(60_000, encounter_end(9, true));
+        engine.feed(60_000, encounter_end_for(1107, 9, true));
         let finished = engine.take_finished(&id).unwrap();
         assert_eq!(finished.player.unwrap().spec_id, Some(268));
     }
@@ -3225,6 +3584,7 @@ mod tests {
             0,
             CombatEvent::ZoneChanged {
                 zone_id: 559,
+                zone_name: String::new(),
                 difficulty_id: 0,
             },
         );
@@ -3315,7 +3675,7 @@ mod tests {
     }
 
     #[test]
-    fn era_raid_records_classic_flavor() {
+    fn era_raid_drafts_carry_era_for_the_coordinator() {
         let mut engine = Engine::new(GameFlavor::Era);
         let actions = engine.feed(0, encounter_start(1107, "Anub'Rekhan", 9));
         assert_eq!(begins(&actions), 1);
@@ -3323,17 +3683,319 @@ mod tests {
             panic!("expected Begin");
         };
         let id = draft.id.clone();
-        assert_eq!(draft.flavor, GameFlavor::Classic);
+        // Storage records Era as Classic; the draft names its source state.
+        assert_eq!(draft.flavor, GameFlavor::Era);
         engine.feed(100, combatant("Player-1-A", None, None));
         engine.feed(
             200,
             cast("Player-1-A", "Alpha-Realm", SELF_FLAGS, "Mortal Strike"),
         );
-        let end = engine.feed(60_000, encounter_end(9, true));
+        let end = engine.feed(60_000, encounter_end_for(1107, 9, true));
         assert_eq!(end, vec![ActivityAction::Complete { id: id.clone() }]);
         let finished = engine.take_finished(&id).unwrap();
         assert_eq!(finished.outcome, Some(Outcome::Win));
-        assert_eq!(finished.flavor, GameFlavor::Classic);
+        assert_eq!(finished.flavor, GameFlavor::Era);
+        // Force end by the draft's flavour reaches the Era state.
+        engine.feed(70_000, encounter_start(1107, "Anub'Rekhan", 9));
+        let ended = engine.engine.force_end(GameFlavor::Era, 80_000);
+        assert_eq!(ended.len(), 1);
+    }
+
+    #[test]
+    fn forever_records_each_dungeon_boss_and_ignores_nested_pulls() {
+        // Sunken Temple farming: Shade of Eranikus starts and ends inside a
+        // Morphaz pull, and the player shows up only before the pull.
+        let mut engine = Engine::new(GameFlavor::Forever);
+        engine.feed(
+            0,
+            CombatEvent::ZoneChanged {
+                zone_id: 109,
+                zone_name: "The Temple of Atal'Hakkar".to_string(),
+                difficulty_id: 0,
+            },
+        );
+        engine.feed(
+            500,
+            cast("Player-1-A", "Korvus Pojkelius", SELF_FLAGS, "Blink"),
+        );
+        // A pet is not the player.
+        engine.feed(600, cast("Pet-0-1", "Water Elemental", 0x1111, "Waterbolt"));
+        let start = |id, name| CombatEvent::EncounterStarted {
+            encounter_id: id,
+            name: String::from(name),
+            difficulty_id: 1,
+            group_size: 5,
+            instance_id: 109,
+        };
+        let end = |id| CombatEvent::EncounterEnded {
+            encounter_id: id,
+            difficulty_id: 1,
+            success: false,
+        };
+        let actions = engine.feed(1_000, start(3586, "Morphaz"));
+        let ActivityAction::Begin { draft, .. } = &actions[0] else {
+            panic!("expected Begin: {actions:?}");
+        };
+        let id = draft.id.clone();
+        assert_eq!(draft.category, Category::Dungeons);
+        engine.feed(1_000, combatant("Player-1-A", Some(1), Some(1482)));
+        assert!(
+            engine
+                .feed(11_000, start(3584, "Shade of Eranikus"))
+                .is_empty()
+        );
+        assert!(engine.feed(12_000, end(3584)).is_empty());
+        let actions = engine.feed(21_000, end(3586));
+        assert_eq!(actions, vec![ActivityAction::Complete { id: id.clone() }]);
+        let finished = engine.take_finished(&id).unwrap();
+        assert_eq!(finished.flavor, GameFlavor::Forever);
+        assert_eq!(finished.outcome, Some(Outcome::Loss));
+        assert_eq!(
+            finished.title.as_deref(),
+            Some("Korvus Pojkelius - The Temple of Atal'Hakkar, Morphaz [N] (Wipe)")
+        );
+        assert_eq!(finished.player.unwrap().spec_id, Some(1482));
+    }
+
+    #[test]
+    fn forever_raid_kill_and_short_dungeon_pull_discard() {
+        let mut engine = Engine::new(GameFlavor::Forever);
+        // A difficulty the table lacks goes by group size.
+        let actions = engine.feed(0, encounter_start(3486, "Elder Tangleclaw", 999));
+        let ActivityAction::Begin { draft, .. } = &actions[0] else {
+            panic!("expected Begin: {actions:?}");
+        };
+        let id = draft.id.clone();
+        assert_eq!(draft.category, Category::Raids);
+        engine.feed(100, combatant("Player-1-A", Some(1), Some(1484)));
+        engine.feed(200, cast("Player-1-A", "Velune Adore", SELF_FLAGS, "Wrath"));
+        let end = CombatEvent::EncounterEnded {
+            encounter_id: 3486,
+            difficulty_id: 999,
+            success: true,
+        };
+        engine.feed(200_000, end);
+        let finished = engine.take_finished(&id).unwrap();
+        assert_eq!(finished.outcome, Some(Outcome::Win));
+        let ActivityDetails::Raid { zone_name, .. } = finished.details else {
+            panic!("expected raid details");
+        };
+        assert_eq!(zone_name.as_deref(), Some("Barrow Deeps"));
+
+        engine.config.min_classic_dungeon_duration_seconds = 30;
+        let actions = engine.feed(300_000, encounter_start(3586, "Morphaz", 1));
+        let ActivityAction::Begin { draft, .. } = &actions[0] else {
+            panic!("expected Begin: {actions:?}");
+        };
+        let id = draft.id.clone();
+        engine.feed(300_000, combatant("Player-1-A", Some(1), Some(1484)));
+        let end = CombatEvent::EncounterEnded {
+            encounter_id: 3586,
+            difficulty_id: 1,
+            success: false,
+        };
+        let actions = engine.feed(310_000, end);
+        assert_eq!(
+            actions,
+            vec![ActivityAction::Discard {
+                id,
+                reason: DiscardReason::BelowMinDuration
+            }]
+        );
+    }
+
+    #[test]
+    fn classic_and_era_record_dungeon_bosses_and_era_battlegrounds() {
+        let mut engine = Engine::new(GameFlavor::Classic);
+        // A challenge-mode boss without its challenge-mode recording is skipped.
+        assert!(
+            engine
+                .feed(0, encounter_start(1426, "Instructor Chillheart", 8))
+                .is_empty()
+        );
+        let actions = engine.feed(1_000, encounter_start(1427, "Jandice Barov", 2));
+        let ActivityAction::Begin { draft, .. } = &actions[0] else {
+            panic!("expected Begin: {actions:?}");
+        };
+        assert_eq!(draft.category, Category::Dungeons);
+        assert_eq!(draft.flavor, GameFlavor::Classic);
+
+        let mut engine = Engine::new(GameFlavor::Era);
+        let zone = |zone_id, zone_name: &str| CombatEvent::ZoneChanged {
+            zone_id,
+            zone_name: zone_name.to_string(),
+            difficulty_id: 0,
+        };
+        let actions = engine.feed(0, zone(489, "Warsong Gulch"));
+        let ActivityAction::Begin { draft, .. } = &actions[0] else {
+            panic!("expected Begin: {actions:?}");
+        };
+        assert_eq!(draft.category, Category::Battlegrounds);
+        assert_eq!(draft.flavor, GameFlavor::Era);
+        let id = draft.id.clone();
+        engine.feed(
+            1_000,
+            cast("Player-1-A", "Alpha-Realm", SELF_FLAGS, "Frostbolt"),
+        );
+        let end = engine.feed(600_000, zone(1519, "Stormwind City"));
+        assert_eq!(end, vec![ActivityAction::Complete { id }]);
+    }
+
+    #[test]
+    fn leaving_the_instance_abandons_a_pull_without_an_end() {
+        let mut engine = Engine::new(GameFlavor::Forever);
+        let zone = |zone_id, zone_name: &str| CombatEvent::ZoneChanged {
+            zone_id,
+            zone_name: zone_name.to_string(),
+            difficulty_id: 0,
+        };
+        engine.feed(0, zone(109, "The Temple of Atal'Hakkar"));
+        let actions = engine.feed(1_000, encounter_start(3586, "Morphaz", 1));
+        let ActivityAction::Begin { draft, .. } = &actions[0] else {
+            panic!("expected Begin: {actions:?}");
+        };
+        let id = draft.id.clone();
+        engine.feed(1_000, combatant("Player-1-A", Some(1), Some(1482)));
+        engine.feed(
+            2_000,
+            cast("Player-1-A", "Korvus Pojkelius", SELF_FLAGS, "Blink"),
+        );
+        // Classic has logged the same instance under another id: not a leave.
+        assert!(
+            engine
+                .feed(3_000, zone(0, "The Temple of Atal'Hakkar"))
+                .is_empty()
+        );
+        let left = engine.feed(30_000, zone(0, "Swamp of Sorrows"));
+        assert_eq!(left, vec![ActivityAction::Abandon { id }]);
+        // A pull started after a map-0 change inside still ends on the way out.
+        engine.feed(40_000, zone(109, "The Temple of Atal'Hakkar"));
+        engine.feed(41_000, zone(0, "The Temple of Atal'Hakkar"));
+        assert_eq!(
+            begins(&engine.feed(60_000, encounter_start(3586, "Morphaz", 1))),
+            1
+        );
+        assert_eq!(
+            engine.engine.forever.zone,
+            Some((109, "The Temple of Atal'Hakkar".into()))
+        );
+        let left = engine.feed(90_000, zone(0, "Swamp of Sorrows"));
+        // No player was seen in this pull, so it ends as a discard.
+        assert!(matches!(left.as_slice(), [ActivityAction::Discard { .. }]));
+        assert!(engine.engine.forever.active.is_none());
+    }
+
+    #[test]
+    fn two_clients_in_one_folder_record_each_pull_once() {
+        let mut engine = Engine::new(GameFlavor::Forever);
+        let from = |engine: &mut Engine, source, at_ms, event| {
+            engine.engine.handle(
+                ParsedEvent {
+                    flavor: GameFlavor::Forever,
+                    source,
+                    occurred_at_ms: at_ms,
+                    event,
+                },
+                &engine.config.clone(),
+            )
+        };
+        let zone = |zone_id, zone_name: &str| CombatEvent::ZoneChanged {
+            zone_id,
+            zone_name: zone_name.to_string(),
+            difficulty_id: 0,
+        };
+        // Korvus's log (0) and Igor's log (1).
+        from(&mut engine, 0, 0, zone(329, "Stratholme"));
+        from(&mut engine, 1, 0, zone(329, "Stratholme"));
+        from(
+            &mut engine,
+            1,
+            10,
+            cast("Player-1-B", "Igor Slonovsky", SELF_FLAGS, "Seal"),
+        );
+        let start = from(
+            &mut engine,
+            0,
+            1_000,
+            encounter_start(474, "Timmy the Cruel", 1),
+        );
+        let ActivityAction::Begin { draft } = &start[0] else {
+            panic!("expected Begin: {start:?}");
+        };
+        let id = draft.id.clone();
+        from(
+            &mut engine,
+            0,
+            1_000,
+            combatant("Player-1-A", Some(1), Some(1482)),
+        );
+        from(
+            &mut engine,
+            0,
+            1_500,
+            cast("Player-1-A", "Korvus Pojkelius", SELF_FLAGS, "Blink"),
+        );
+        // Igor's copy of the same pull, and his release to a graveyard, do
+        // not touch Korvus's recording.
+        assert!(
+            from(
+                &mut engine,
+                1,
+                1_001,
+                encounter_start(474, "Timmy the Cruel", 1)
+            )
+            .is_empty()
+        );
+        assert!(from(&mut engine, 1, 5_000, zone(0, "Eastern Plaguelands")).is_empty());
+        let end = from(&mut engine, 0, 20_000, encounter_end_for(474, 1, true));
+        assert_eq!(end, vec![ActivityAction::Complete { id: id.clone() }]);
+        let finished = engine.take_finished(&id).unwrap();
+        assert_eq!(finished.player.unwrap().name, "Korvus Pojkelius");
+        // Igor's lines from that fight, read late, start nothing.
+        assert!(
+            from(
+                &mut engine,
+                1,
+                1_001,
+                encounter_start(474, "Timmy the Cruel", 1)
+            )
+            .is_empty()
+        );
+        assert!(from(&mut engine, 1, 20_001, encounter_end_for(474, 1, true)).is_empty());
+        // A later pull on Igor's log records, named after his own zone.
+        let start = from(
+            &mut engine,
+            1,
+            60_000,
+            encounter_start(475, "Willey Hopebreaker", 1),
+        );
+        let ActivityAction::Begin { draft } = &start[0] else {
+            panic!("expected Begin: {start:?}");
+        };
+        let ActivityDetails::Raid { zone_name, .. } = &draft.details else {
+            panic!("expected raid details");
+        };
+        assert_eq!(zone_name.as_deref(), Some("Eastern Plaguelands"));
+    }
+
+    #[test]
+    fn started_mid_run_names_the_dungeon_from_the_encounter_map() {
+        let mut engine = Engine::new(GameFlavor::Forever);
+        let start = CombatEvent::EncounterStarted {
+            encounter_id: 477,
+            name: "Archivist Galford".into(),
+            difficulty_id: 1,
+            group_size: 5,
+            instance_id: 329,
+        };
+        let actions = engine.feed(0, start);
+        let ActivityAction::Begin { draft } = &actions[0] else {
+            panic!("expected Begin: {actions:?}");
+        };
+        let ActivityDetails::Raid { zone_name, .. } = &draft.details else {
+            panic!("expected raid details");
+        };
+        assert_eq!(zone_name.as_deref(), Some("Stratholme"));
     }
 
     #[test]
@@ -3346,6 +4008,7 @@ mod tests {
             1_000,
             CombatEvent::ZoneChanged {
                 zone_id: 30,
+                zone_name: String::new(),
                 difficulty_id: 0,
             },
         );

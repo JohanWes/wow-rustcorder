@@ -137,7 +137,7 @@ pub static CAPTURE_SWITCHES: [SwitchSpec; 1] = [SwitchSpec {
 
 /// Rail order: raids, dungeons, arena sizes, skirmish, shuffle, battlegrounds,
 /// challenge modes.
-pub static ACTIVITY_SWITCHES: [SwitchSpec; 9] = [
+pub static ACTIVITY_SWITCHES: [SwitchSpec; 10] = [
     SwitchSpec {
         field: "activities.record_raids",
         title: "Record raids",
@@ -151,6 +151,13 @@ pub static ACTIVITY_SWITCHES: [SwitchSpec; 9] = [
         subtitle: "",
         get: |config| config.activities.record_dungeons,
         set: |config, value| config.activities.record_dungeons = value,
+    },
+    SwitchSpec {
+        field: "activities.record_classic_dungeons",
+        title: "Record dungeon bosses",
+        subtitle: "Classic, Era and Forever: one recording per boss pull",
+        get: |config| config.activities.record_classic_dungeons,
+        set: |config, value| config.activities.record_classic_dungeons = value,
     },
     SwitchSpec {
         field: "activities.record_two_v_two",
@@ -223,7 +230,7 @@ pub static ACTIVITY_COMBOS: [ComboSpec; 1] = [ComboSpec {
     },
 }];
 
-pub static ACTIVITY_SPINS: [SpinSpec; 4] = [
+pub static ACTIVITY_SPINS: [SpinSpec; 5] = [
     SpinSpec {
         field: "activities.min_raid_duration_seconds",
         title: "Minimum raid duration",
@@ -253,6 +260,16 @@ pub static ACTIVITY_SPINS: [SpinSpec; 4] = [
         step: 1.0,
         get: |config| f64::from(config.activities.min_keystone_level),
         set: |config, value| config.activities.min_keystone_level = value as u32,
+    },
+    SpinSpec {
+        field: "activities.min_classic_dungeon_duration_seconds",
+        title: "Minimum dungeon boss duration",
+        subtitle: "Seconds; shorter dungeon boss pulls are discarded (0–10000)",
+        min: 0.0,
+        max: 10_000.0,
+        step: 5.0,
+        get: |config| f64::from(config.activities.min_classic_dungeon_duration_seconds),
+        set: |config, value| config.activities.min_classic_dungeon_duration_seconds = value as i32,
     },
     SpinSpec {
         field: "activities.dungeon_overrun_seconds",
@@ -372,7 +389,7 @@ pub static INTERFACE_SWITCHES: [SwitchSpec; 5] = [
     },
 ];
 
-pub static PATHS: [PathSpec; 6] = [
+pub static PATHS: [PathSpec; 7] = [
     PathSpec {
         field: "flavors.retail",
         title: "Retail",
@@ -429,6 +446,17 @@ pub static PATHS: [PathSpec; 6] = [
         }),
     },
     PathSpec {
+        field: "flavors.forever",
+        title: "Forever",
+        needs_write: false,
+        get: |config| &config.flavors.forever.log_dir,
+        set: |config, path| config.flavors.forever.log_dir = path,
+        enabled: Some(EnabledAccess {
+            get: |config| config.flavors.forever.enabled,
+            set: |config, value| config.flavors.forever.enabled = value,
+        }),
+    },
+    PathSpec {
         field: "storage.recording_dir",
         title: "Recording folder",
         needs_write: true,
@@ -446,8 +474,12 @@ pub fn row_sensitive(field: &str, config: &Config) -> bool {
         | "activities.min_raid_duration_seconds"
         | "activities.current_raid_only"
         | "activities.raid_overrun_seconds" => config.activities.record_raids,
-        "activities.min_keystone_level" | "activities.dungeon_overrun_seconds" => {
-            config.activities.record_dungeons
+        "activities.min_keystone_level" => config.activities.record_dungeons,
+        "activities.dungeon_overrun_seconds" => {
+            config.activities.record_dungeons || config.activities.record_classic_dungeons
+        }
+        "activities.min_classic_dungeon_duration_seconds" => {
+            config.activities.record_classic_dungeons
         }
         "manual.sound" => config.manual.enabled,
         "capture.audio_input" => config.capture.audio_input.is_some(),
@@ -722,7 +754,8 @@ impl Settings {
         logs_group.set_description(Some(
             "Enable each World of Warcraft flavour and choose its Logs folder.",
         ));
-        for spec in PATHS.iter().take(5) {
+        // Every path but the last (the recording folder) is a combat log.
+        for spec in PATHS.iter().take(PATHS.len() - 1) {
             let (row, select) = path_row(spec, &draft, &registry, &refresh, parent);
             gated.push(select.upcast());
             logs_group.add(&row);
@@ -784,7 +817,7 @@ impl Settings {
         let storage_page = adw::PreferencesPage::new();
         let storage_group = adw::PreferencesGroup::new();
         storage_group.set_title("Storage");
-        for spec in PATHS.iter().skip(5) {
+        for spec in PATHS.iter().skip(PATHS.len() - 1) {
             let (row, select) = path_row(spec, &draft, &registry, &refresh, parent);
             gated.push(select.upcast());
             storage_group.add(&row);

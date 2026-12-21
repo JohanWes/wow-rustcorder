@@ -841,8 +841,15 @@ impl Coordinator {
     /// The single entry point for parsed events, shared by live logs and test
     /// recordings.
     fn feed(&mut self, event: ParsedEvent) {
-        self.last_event
-            .insert(event.flavor.clone(), (now_unix_ms(), event.occurred_at_ms));
+        // Another WoW client's log must not keep the activity's data
+        // timeout from firing.
+        if self
+            .engine
+            .accepts(&event.flavor, event.source, event.occurred_at_ms)
+        {
+            self.last_event
+                .insert(event.flavor.clone(), (now_unix_ms(), event.occurred_at_ms));
+        }
         let actions = self.engine.handle(event, &self.config.activities);
         for action in actions {
             self.apply(action);
@@ -1015,7 +1022,8 @@ impl Coordinator {
         }
     }
 
-    /// Retail 10 min, classic/era 2 min without new log data ends at last-data time.
+    /// Retail and Forever 10 min, classic/era 2 min without new log data ends
+    /// at last-data time. Forever writes its log late, so it gets retail's.
     fn check_data_timeout(&mut self, now_ms: i64) {
         let Some(active) = self.active.as_ref() else {
             return;
@@ -1024,7 +1032,7 @@ impl Coordinator {
             return;
         }
         let flavor = active.draft.flavor.clone();
-        let limit = if flavor == GameFlavor::Retail {
+        let limit = if matches!(flavor, GameFlavor::Retail | GameFlavor::Forever) {
             RETAIL_DATA_TIMEOUT_MS
         } else {
             CLASSIC_DATA_TIMEOUT_MS
@@ -1948,6 +1956,7 @@ fn enabled_log_sources(config: &Config) -> Vec<(&'static str, GameFlavor, PathBu
             &config.flavors.classic_ptr,
         ),
         ("era", GameFlavor::Era, &config.flavors.era),
+        ("forever", GameFlavor::Forever, &config.flavors.forever),
     ]
     .into_iter()
     .filter(|(_, _, flavor)| flavor.enabled && !flavor.log_dir.path.as_os_str().is_empty())
@@ -2061,6 +2070,7 @@ fn test_events(
 
     let retail = |event: CombatEvent, at_ms: i64| ParsedEvent {
         flavor: GameFlavor::Retail,
+        source: 0,
         occurred_at_ms: at_ms,
         event,
     };
@@ -2087,8 +2097,11 @@ fn test_events(
                 encounter_id: 2820,
                 name: "Test Encounter".to_owned(),
                 difficulty_id: 16,
+                group_size: 20,
+                instance_id: 0,
             },
             CombatEvent::EncounterEnded {
+                encounter_id: 2820,
                 difficulty_id: 16,
                 success: true,
             },
@@ -2096,10 +2109,12 @@ fn test_events(
         Category::Battlegrounds => (
             CombatEvent::ZoneChanged {
                 zone_id: 30,
+                zone_name: "Alterac Valley".to_owned(),
                 difficulty_id: 0,
             },
             CombatEvent::ZoneChanged {
                 zone_id: 0,
+                zone_name: String::new(),
                 difficulty_id: 0,
             },
         ),

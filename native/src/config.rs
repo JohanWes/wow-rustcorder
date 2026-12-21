@@ -73,27 +73,31 @@ pub struct FlavorConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct FlavorSettings {
     pub retail: FlavorConfig,
     pub retail_ptr: FlavorConfig,
     pub classic: FlavorConfig,
     pub classic_ptr: FlavorConfig,
     pub era: FlavorConfig,
+    pub forever: FlavorConfig,
 }
 
 impl FlavorSettings {
-    fn in_field_order(&self) -> [(&'static str, &FlavorConfig); 5] {
+    fn in_field_order(&self) -> [(&'static str, &FlavorConfig); 6] {
         [
             ("flavors.retail", &self.retail),
             ("flavors.retail_ptr", &self.retail_ptr),
             ("flavors.classic", &self.classic),
             ("flavors.classic_ptr", &self.classic_ptr),
             ("flavors.era", &self.era),
+            ("flavors.forever", &self.forever),
         ]
     }
 
     /// Windows executables of the enabled flavors, so the recorder never
-    /// films a client whose logs it is not reading. Era runs as Classic.
+    /// films a client whose logs it is not reading. Era runs as Classic,
+    /// Forever under the same exe name as Retail.
     /// With none enabled nothing records, and every exe keeps the list valid.
     pub fn windows_exes(&self) -> Vec<&'static str> {
         let all = [
@@ -102,6 +106,7 @@ impl FlavorSettings {
             (&self.classic, "WowClassic.exe"),
             (&self.classic_ptr, "WowClassicT.exe"),
             (&self.era, "WowClassic.exe"),
+            (&self.forever, "Wow.exe"),
         ];
         let mut exes: Vec<&'static str> = Vec::new();
         for (flavor, exe) in all {
@@ -121,6 +126,8 @@ impl FlavorSettings {
 pub struct ActivitySettings {
     pub record_raids: bool,
     pub record_dungeons: bool,
+    /// Dungeon boss fights outside Mythic+ (Classic, Era and Forever).
+    pub record_classic_dungeons: bool,
     pub record_two_v_two: bool,
     pub record_three_v_three: bool,
     pub record_five_v_five: bool,
@@ -131,6 +138,7 @@ pub struct ActivitySettings {
     pub min_keystone_level: u32,
     pub min_raid_difficulty: RaidDifficulty,
     pub min_raid_duration_seconds: i32,
+    pub min_classic_dungeon_duration_seconds: i32,
     pub current_raid_only: bool,
     pub raid_overrun_seconds: u32,
     pub dungeon_overrun_seconds: u32,
@@ -141,6 +149,7 @@ impl Default for ActivitySettings {
         Self {
             record_raids: true,
             record_dungeons: true,
+            record_classic_dungeons: true,
             record_two_v_two: true,
             record_three_v_three: true,
             record_five_v_five: true,
@@ -151,6 +160,7 @@ impl Default for ActivitySettings {
             min_keystone_level: 2,
             min_raid_difficulty: RaidDifficulty::Lfr,
             min_raid_duration_seconds: 15,
+            min_classic_dungeon_duration_seconds: 0,
             current_raid_only: false,
             raid_overrun_seconds: 15,
             dungeon_overrun_seconds: 5,
@@ -162,6 +172,7 @@ impl ActivitySettings {
     fn any_enabled(&self) -> bool {
         self.record_raids
             || self.record_dungeons
+            || self.record_classic_dungeons
             || self.record_two_v_two
             || self.record_three_v_three
             || self.record_five_v_five
@@ -450,6 +461,12 @@ impl Config {
             problems.push(ValidationProblem::new(
                 "activities.min_raid_duration_seconds",
                 "Minimum raid duration cannot exceed 10000 seconds.",
+            ));
+        }
+        if self.activities.min_classic_dungeon_duration_seconds > 10_000 {
+            problems.push(ValidationProblem::new(
+                "activities.min_classic_dungeon_duration_seconds",
+                "Minimum dungeon boss duration cannot exceed 10000 seconds.",
             ));
         }
         if self.activities.raid_overrun_seconds > 60 {
@@ -1055,6 +1072,7 @@ mod tests {
     fn disable_automatic_activities(config: &mut Config) {
         config.activities.record_raids = false;
         config.activities.record_dungeons = false;
+        config.activities.record_classic_dungeons = false;
         config.activities.record_two_v_two = false;
         config.activities.record_three_v_three = false;
         config.activities.record_five_v_five = false;

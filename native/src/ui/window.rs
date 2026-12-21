@@ -814,7 +814,7 @@ fn present_about(parent: &impl IsA<gtk4::Widget>, application: &adw::Application
     about.set_license_type(gtk4::License::Gpl30);
     about.set_comments(
         "Automatic World of Warcraft recording and review.\n\nCategory icons: \
-         Lucide contributors (ISC License); dragon and dungeon icons by \
+         Lucide contributors (ISC License); dragon, dungeon and skull icons by \
          Fonticons, Inc. (CC BY 4.0). Full notices are bundled with the \
          application.",
     );

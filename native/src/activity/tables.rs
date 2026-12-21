@@ -63,6 +63,7 @@ static INSTANCE_DIFFICULTY: &[(u32, DifficultyInfo)] = &[
     (7, DifficultyInfo { mapped: Lfr, short: "LFR", party: Raid }),
     (8, DifficultyInfo { mapped: Mythic, short: "Mythic Keystone", party: Party }),
     (9, DifficultyInfo { mapped: Normal, short: "40", party: Raid }),
+    (148, DifficultyInfo { mapped: Normal, short: "20", party: Raid }),
     (14, DifficultyInfo { mapped: Normal, short: "N", party: Raid }),
     (15, DifficultyInfo { mapped: Heroic, short: "HC", party: Raid }),
     (16, DifficultyInfo { mapped: Mythic, short: "M", party: Raid }),
@@ -79,10 +80,17 @@ static INSTANCE_DIFFICULTY: &[(u32, DifficultyInfo)] = &[
     (186, DifficultyInfo { mapped: Normal, short: "N", party: Raid }),
     (193, DifficultyInfo { mapped: Heroic, short: "10HC", party: Raid }),
     (194, DifficultyInfo { mapped: Heroic, short: "25HC", party: Raid }),
+    (197, DifficultyInfo { mapped: Normal, short: "10", party: Raid }),
     (198, DifficultyInfo { mapped: Normal, short: "10N", party: Raid }),
     (215, DifficultyInfo { mapped: Normal, short: "10N", party: Raid }),
     (226, DifficultyInfo { mapped: Normal, short: "N", party: Raid }),
+    (231, DifficultyInfo { mapped: Normal, short: "N", party: Raid }),
     (233, DifficultyInfo { mapped: Mythic, short: "M", party: Raid }),
+    // WoW Forever
+    (242, DifficultyInfo { mapped: Normal, short: "20", party: Raid }),
+    (243, DifficultyInfo { mapped: Normal, short: "10", party: Raid }),
+    (255, DifficultyInfo { mapped: Normal, short: "20", party: Raid }),
+    (256, DifficultyInfo { mapped: Normal, short: "10", party: Raid }),
 ];
 
 pub(super) fn difficulty_info(id: u32) -> Option<&'static DifficultyInfo> {
@@ -120,6 +128,9 @@ static RAID_INSTANCES: &[RaidInstance] = &[
     RaidInstance { zone_id: 3429, name: "Ruins of Ahn'Qiraj", short_name: "AQ20", encounters: &[718, 719, 720, 721, 722, 723] },
     RaidInstance { zone_id: 3428, name: "Temple of Ahn'Qiraj", short_name: "AQ40", encounters: &[709, 710, 711, 712, 713, 714, 715, 716, 717] },
     RaidInstance { zone_id: 16236, name: "Scarlet Enclave", short_name: "Scarlet Enclave", encounters: &[3185, 3187, 3196, 3186, 3197, 3188, 3190, 3189] },
+    // WoW Forever: its new raids have no AreaTable row, so the zone id is the map id.
+    RaidInstance { zone_id: 2981, name: "Hyjal Summit", short_name: "Hyjal", encounters: &[3337, 3338, 3339, 3340, 3341, 3342, 3343, 3344, 3345, 3346, 3347, 3348, 3349] },
+    RaidInstance { zone_id: 3052, name: "The Barrow Deeps", short_name: "Barrow Deeps", encounters: &[3483, 3484, 3485, 3486, 3487, 3488, 3489, 3490, 3491] },
     // The Burning Crusade
     RaidInstance { zone_id: 3457, name: "Karazhan", short_name: "Karazhan", encounters: &[652, 653, 654, 655, 656, 657, 658, 659, 660, 661, 662] },
     RaidInstance { zone_id: 3923, name: "Gruul's Lair", short_name: "Gruul", encounters: &[649, 650] },
@@ -420,6 +431,13 @@ static CLASSIC_BATTLEGROUNDS: &[(u32, &str)] = &[
     (968, "Eye of the Storm"), (998, "Temple of Kotmogu"), (1105, "Deepwind Gorge"),
 ];
 
+/// WoW Forever battlegrounds by map id, from the client's `Map` table.
+#[rustfmt::skip]
+static FOREVER_BATTLEGROUNDS: &[(u32, &str)] = &[
+    (30, "Alterac Valley"), (489, "Warsong Gulch"), (529, "Arathi Basin"),
+    (2997, "Darkspear Islands"), (3005, "The Battle for Gilneas"),
+];
+
 #[rustfmt::skip]
 static RETAIL_ARENAS: &[(u32, &str)] = &[
     (1672, "Blade's Edge"), (617, "Dalaran Sewers"), (1505, "Nagrand"),
@@ -452,9 +470,14 @@ pub(super) fn classic_battleground_name(zone_id: u32) -> Option<&'static str> {
     lookup(CLASSIC_BATTLEGROUNDS, zone_id)
 }
 
+pub(super) fn forever_battleground_name(zone_id: u32) -> Option<&'static str> {
+    lookup(FOREVER_BATTLEGROUNDS, zone_id)
+}
+
 pub(super) fn battleground_name(zone_id: u32) -> &'static str {
     retail_battleground_name(zone_id)
         .or_else(|| classic_battleground_name(zone_id))
+        .or_else(|| forever_battleground_name(zone_id))
         .unwrap_or("Unknown Battleground")
 }
 
@@ -476,6 +499,7 @@ pub(super) fn arena_zone_name(flavor: &GameFlavor, zone_id: u32) -> Option<Strin
 pub(crate) fn instance_name(flavor: &GameFlavor, zone_id: u32, map_id: u32) -> Option<String> {
     let merged = retail_battleground_name(zone_id)
         .or_else(|| classic_battleground_name(zone_id))
+        .or_else(|| forever_battleground_name(zone_id))
         .or_else(|| lookup(RETAIL_ARENAS, zone_id))
         .or_else(|| lookup(CLASSIC_ARENAS, zone_id))
         .or_else(|| lookup(DUNGEONS_BY_ZONE_ID, zone_id));
@@ -720,6 +744,73 @@ pub(super) fn md5_hex(input: &[u8]) -> String {
         }
     }
     digest
+}
+
+/// Dungeon and raid map ids to names, from WoW Forever's Map table; the
+/// Vanilla instances keep these ids in every Classic client. Names a boss
+/// pull whose zone line was missed (the app started mid-run).
+const INSTANCE_MAPS: &[(u32, &str)] = &[
+    (33, "Shadowfang Keep"),
+    (34, "Stormwind Stockade"),
+    (36, "Deadmines"),
+    (43, "Wailing Caverns"),
+    (47, "Razorfen Kraul"),
+    (48, "Blackfathom Deeps"),
+    (70, "Uldaman"),
+    (90, "Gnomeregan"),
+    (109, "Sunken Temple"),
+    (129, "Razorfen Downs"),
+    (189, "Scarlet Monastery"),
+    (209, "Zul'Farrak"),
+    (229, "Blackrock Spire"),
+    (230, "Blackrock Depths"),
+    (249, "Onyxia's Lair"),
+    (269, "Caverns of Time"),
+    (289, "Scholomance"),
+    (309, "Zul'Gurub"),
+    (329, "Stratholme"),
+    (349, "Maraudon"),
+    (389, "Ragefire Chasm"),
+    (409, "Molten Core"),
+    (429, "Dire Maul"),
+    (469, "Blackwing Lair"),
+    (509, "Ruins of Ahn'Qiraj"),
+    (531, "Ahn'Qiraj Temple"),
+    (533, "Naxxramas"),
+    (2720, "The Searing Basin"),
+    (2784, "Demon Fall Canyon"),
+    (2789, "The Tainted Scar"),
+    (2791, "Storm Cliffs"),
+    (2804, "The Crystal Vale"),
+    (2806, "Shadow Hold"),
+    (2807, "Burning of Andorhal"),
+    (2817, "Starfall Barrow Den"),
+    (2832, "Nightmare Grove"),
+    (2853, "Deadwind Pass"),
+    (2856, "Scarlet Enclave"),
+    (2875, "Karazhan Crypts"),
+    (2902, "The Scarab Dais"),
+    (2921, "Naxxramas"),
+    (2959, "City of Dalaran"),
+    (2970, "The Drowned City"),
+    (2974, "Blackmaw Hold"),
+    (2981, "Hyjal Summit"),
+    (2994, "Alcaz Prison"),
+    (2998, "Excavation Site: Wetlands"),
+    (2999, "Ruins of Lordaeron"),
+    (3001, "The Shaper's Terrace"),
+    (3039, "Krol'dok Stronghold"),
+    (3049, "Archimonde's Fall"),
+    (3052, "The Barrow Deeps"),
+    (3065, "The Hall of Thanes"),
+    (3109, "Manor Mistmantle"),
+];
+
+pub(super) fn instance_map_name(map_id: u32) -> Option<&'static str> {
+    INSTANCE_MAPS
+        .iter()
+        .find(|(id, _)| *id == map_id)
+        .map(|(_, name)| *name)
 }
 
 #[cfg(test)]
