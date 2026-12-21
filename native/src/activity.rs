@@ -2382,21 +2382,22 @@ fn finish(
     };
     let draft = build_draft(active, outcome, ended_at_ms);
     let id = draft.id.clone();
-    let action = if draft.player.is_none() || !zone_ok {
-        ActivityAction::Discard {
-            id,
-            reason: DiscardReason::IncompleteMetadata,
-        }
-    } else if (draft.duration_ms.unwrap_or_default() as i64)
+    // Duration first: a pull too short to keep often has no combatants yet,
+    // and only a recording that should have been kept is worth recovering.
+    let action = if (draft.duration_ms.unwrap_or_default() as i64)
         < match draft.category {
             Category::Raids => i64::from(config.min_raid_duration_seconds) * 1_000,
             Category::Dungeons => i64::from(config.min_classic_dungeon_duration_seconds) * 1_000,
             _ => 0,
-        }
-    {
+        } {
         ActivityAction::Discard {
             id,
             reason: DiscardReason::BelowMinDuration,
+        }
+    } else if draft.player.is_none() || !zone_ok {
+        ActivityAction::Discard {
+            id,
+            reason: DiscardReason::IncompleteMetadata,
         }
     } else {
         match end {

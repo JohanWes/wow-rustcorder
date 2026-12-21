@@ -634,6 +634,25 @@ fn commands_are_served_while_a_capture_is_ending() {
     assert_eq!(harness.latest.entries[0].category, Category::Raids);
 }
 
+/// WoW logs pulls that end milliseconds after they start. They must not start
+/// a capture, and the real pull that follows must still be recorded.
+#[test]
+fn a_pull_that_ends_as_it_starts_is_never_captured() {
+    let mut harness = Harness::new("phantom");
+    let phantom_ms = now_unix_ms();
+    let mut lines = raid_start(phantom_ms);
+    lines.truncate(2);
+    lines.push(raid_end(phantom_ms + 10, false));
+    harness.log(&lines);
+    harness.log(&raid_start(phantom_ms + 20));
+    harness.pump(|snapshot| snapshot.active.is_some());
+    harness.log(&[raid_end(now_unix_ms(), true)]);
+    harness.pump(|snapshot| snapshot.entries.len() == 1);
+
+    let requests = fs::read_to_string(harness.root.join("recorder/fake-requests")).unwrap();
+    assert_eq!(requests.matches("start-replay-recording").count(), 1);
+}
+
 /// A new pull without an `ENCOUNTER_END` for the previous one supersedes it:
 /// both must be saved, the old one abandoned.
 #[test]

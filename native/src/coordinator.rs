@@ -23,7 +23,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryS
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::activity::{ActivityAction, ActivityEngine, RecordingDraft};
+use crate::activity::{ActivityAction, ActivityEngine, DiscardReason, RecordingDraft};
 use crate::config::{Config, ConfigError, LayoutSettings, ValidationProblem};
 use crate::domain::{
     ActivityDetails, Category, CorrelatedActivity, DeathMarkerVisibility, GameFlavor, LibraryEntry,
@@ -316,10 +316,10 @@ struct ActiveRecording {
 
 /// A capture whose stop was requested and whose artifacts have not arrived.
 /// `Finalize` carries the draft the media worker needs; `Discard` only waits
-/// so the artifacts can be swept instead of kept.
+/// to clear the artifacts away, as its reason asks.
 enum EndingCapture {
     Finalize(Box<RecordingDraft>),
-    Discard,
+    Discard(DiscardReason),
 }
 
 /// An activity held back because GSR was still writing the previous capture.
@@ -842,14 +842,48 @@ impl Coordinator {
                 events.extend(polled);
             }
         }
+        // WoW logs phantom pulls whose start and end land in the same poll.
+        // Holding a start back until the next action or the end of the batch
+        // keeps those from ever reaching the recorder.
+        let mut held = None;
         for event in events {
-            self.feed(event);
+            for action in self.handle_event(event) {
+                match (held.take(), action) {
+                    (
+                        Some(ActivityAction::Begin { draft }),
+                        ActivityAction::Discard { id, reason },
+                    ) if draft.id == id => {
+                        let _ = self.engine.take_finished(&id);
+                        tracing::info!(?reason, "ignoring a pull that ended as it started");
+                    }
+                    (previous, action) => {
+                        if let Some(previous) = previous {
+                            self.apply(previous);
+                        }
+                        if matches!(action, ActivityAction::Begin { .. }) {
+                            held = Some(action);
+                        } else {
+                            self.apply(action);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(action) = held {
+            self.apply(action);
+        }
+    }
+
+    /// Feed one event and act on it right away (test recordings).
+    fn feed(&mut self, event: ParsedEvent) {
+        for action in self.handle_event(event) {
+            self.apply(action);
         }
     }
 
     /// The single entry point for parsed events, shared by live logs and test
     /// recordings.
-    fn feed(&mut self, event: ParsedEvent) {
+    fn handle_event(&mut self, event: ParsedEvent) -> Vec<ActivityAction> {
         // Another WoW client's log must not keep the activity's data
         // timeout from firing.
         if self
@@ -859,10 +893,7 @@ impl Coordinator {
             self.last_event
                 .insert(event.flavor.clone(), (now_unix_ms(), event.occurred_at_ms));
         }
-        let actions = self.engine.handle(event, &self.config.activities);
-        for action in actions {
-            self.apply(action);
-        }
+        self.engine.handle(event, &self.config.activities)
     }
 
     fn apply(&mut self, action: ActivityAction) {
@@ -913,7 +944,7 @@ impl Coordinator {
                 {
                     tracing::info!(?reason, "discarding recording");
                     self.active = None;
-                    self.cancel_capture(&id);
+                    self.cancel_capture(&id, reason);
                 }
             }
         }
@@ -1190,11 +1221,12 @@ impl Coordinator {
         }
     }
 
-    /// Stop capture without producing an entry and quarantine what GSR wrote.
-    fn cancel_capture(&mut self, id: &RecordingId) {
+    /// Stop capture without producing an entry; `capture_ended` clears away
+    /// what GSR wrote.
+    fn cancel_capture(&mut self, id: &RecordingId, reason: DiscardReason) {
         self.dirty = true;
         match self.recorder.request_end(id) {
-            Ok(()) => self.ending = Some(EndingCapture::Discard),
+            Ok(()) => self.ending = Some(EndingCapture::Discard(reason)),
             Err(error) => self.push_recorder_problem(&error),
         }
     }
@@ -1211,7 +1243,15 @@ impl Coordinator {
                 self.push_recorder_problem(&RecorderError::MissingRegularArtifact);
                 self.sweep_capture_dirs();
             }
-            (Some(EndingCapture::Discard), Some(artifacts)) => {
+            // Shorter than the user wants to keep: nothing to recover.
+            (Some(EndingCapture::Discard(DiscardReason::BelowMinDuration)), Some(artifacts)) => {
+                for path in artifacts.replay.iter().chain([&artifacts.regular]) {
+                    if let Err(error) = std::fs::remove_file(path) {
+                        tracing::warn!(%error, path = %path.display(), "discarded capture could not be deleted");
+                    }
+                }
+            }
+            (Some(EndingCapture::Discard(_)), Some(artifacts)) => {
                 let report = self
                     .storage
                     .quarantine_capture(&artifacts, "discarded recording");
@@ -1219,7 +1259,7 @@ impl Coordinator {
                     tracing::warn!(failures = ?report.failures, "discarded capture could not be quarantined");
                 }
             }
-            (Some(EndingCapture::Discard), None) => self.sweep_capture_dirs(),
+            (Some(EndingCapture::Discard(_)), None) => self.sweep_capture_dirs(),
             (None, _) => {}
         }
         // Quitting drains this same path and the recorder is killed right
@@ -1296,6 +1336,7 @@ impl Coordinator {
     /// Finalization is always chosen before queued user work, and only one job
     /// is in flight at a time. A capture that has been asked to stop counts as
     /// queued finalization: its artifacts are moments away, and letting a clip
+    /// start now would make the recording wait for it.
     fn dispatch_media(&mut self) {
         if self.media_busy.is_some() {
             return;
@@ -1764,7 +1805,7 @@ impl Coordinator {
         // A stop was requested and GSR is still writing: the recording is not
         // over from the user's side, so do not fall back to Ready. A discarded
         // capture is not being saved, so say what is actually happening.
-        if matches!(self.ending, Some(EndingCapture::Discard)) {
+        if matches!(self.ending, Some(EndingCapture::Discard(_))) {
             return RecorderStatus::Finalizing {
                 title: "Discarding recording".to_owned(),
             };
@@ -2249,6 +2290,7 @@ mod tests {
         ActiveRecording, CaptureArtifacts, Coordinator, EndingCapture, EntryUpdate, MediaConfig,
         RecordingDraft, RecordingMode, Setup, Storage, Timeouts, now_unix_ms,
     };
+    use crate::activity::DiscardReason;
     use crate::config::{CONFIG_FILENAME, Config};
     use crate::domain::{
         ActivityDetails, Category, GameFlavor, LibraryEntry, MediaFacts, MeterData, Outcome,
@@ -2295,7 +2337,7 @@ mod tests {
             // The queued recording's finalization is running.
             coordinator.media_busy = Some(WorkKind::Finalize);
 
-            coordinator.ending = Some(EndingCapture::Discard);
+            coordinator.ending = Some(EndingCapture::Discard(DiscardReason::IncompleteMetadata));
             coordinator.capture_ended(Some(CaptureArtifacts {
                 replay: None,
                 regular: discarded.clone(),
@@ -2305,8 +2347,19 @@ mod tests {
             assert!(!discarded.exists(), "the discarded capture was kept");
             assert!(queued.exists(), "the discard swept a queued input");
 
+            // Too short to keep: deleted, not moved to Recovery (counted below).
+            std::fs::write(&discarded, b"short").unwrap();
+            coordinator.ending = Some(EndingCapture::Discard(DiscardReason::BelowMinDuration));
+            coordinator.capture_ended(Some(CaptureArtifacts {
+                replay: None,
+                regular: discarded.clone(),
+                regular_started_at_ms: 0,
+                regular_stopped_at_ms: 0,
+            }));
+            assert!(!discarded.exists(), "the short capture was kept");
+
             // GSR never produced the regular file: sweep, but not yet.
-            coordinator.ending = Some(EndingCapture::Discard);
+            coordinator.ending = Some(EndingCapture::Discard(DiscardReason::IncompleteMetadata));
             coordinator.capture_ended(None);
             assert!(queued.exists(), "the sweep ran while media work was busy");
 
