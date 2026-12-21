@@ -27,8 +27,8 @@ use crate::activity::{ActivityAction, ActivityEngine, RecordingDraft};
 use crate::config::{Config, ConfigError, LayoutSettings, ValidationProblem};
 use crate::domain::{
     ActivityDetails, Category, CorrelatedActivity, DeathMarkerVisibility, GameFlavor, LibraryEntry,
-    MarkerVisibility, MediaFacts, MeterData, Outcome, Problem, RecorderStatus, RecordingId,
-    RecoveryAction, WorkKind, WorkProgress,
+    LibraryGame, MarkerVisibility, MediaFacts, MeterData, Outcome, Problem, RecorderStatus,
+    RecordingId, RecoveryAction, WorkKind, WorkProgress,
 };
 use crate::logwatch::LogTailer;
 use crate::media_jobs::{MediaConfig, MediaControl, MediaEvent, MediaJob, MediaWorker};
@@ -111,6 +111,9 @@ pub enum Command {
     SetSelectedCategory {
         category: Category,
     },
+    SetSelectedGame {
+        game: LibraryGame,
+    },
     SetMarkerVisibility {
         deaths: DeathMarkerVisibility,
         encounters: MarkerVisibility,
@@ -141,7 +144,6 @@ pub struct ActiveRecordingView {
 pub struct AppSnapshot {
     pub entries: Arc<Vec<LibraryEntry>>,
     pub correlations: Arc<Vec<CorrelatedActivity>>,
-    pub category_counts: Vec<(Category, usize)>,
     pub status: RecorderStatus,
     pub active: Option<ActiveRecordingView>,
     pub config: Config,
@@ -593,6 +595,13 @@ impl Coordinator {
                 let mut draft = self.config.clone();
                 draft.interface.selected_category = category;
                 self.patch_config(draft);
+            }
+            Command::SetSelectedGame { game } => {
+                if self.config.interface.selected_game != game {
+                    let mut draft = self.config.clone();
+                    draft.interface.selected_game = game;
+                    self.patch_config(draft);
+                }
             }
             Command::SetMarkerVisibility {
                 deaths,
@@ -1787,7 +1796,6 @@ impl Coordinator {
         Arc::new(AppSnapshot {
             entries: Arc::clone(&self.index.entries),
             correlations: Arc::clone(&self.index.correlations),
-            category_counts: category_counts(&self.index.entries),
             status: self.status(),
             active,
             config: self.config.clone(),
@@ -2000,20 +2008,6 @@ fn advanced_logging_enabled(log_dir: &Path) -> Option<bool> {
         let line = line.trim();
         line.starts_with("SET advancedCombatLogging") && line.rsplit(' ').next() == Some("\"1\"")
     }))
-}
-
-fn category_counts(entries: &[LibraryEntry]) -> Vec<(Category, usize)> {
-    let mut counts: Vec<(Category, usize)> = Vec::new();
-    for entry in entries {
-        match counts
-            .iter_mut()
-            .find(|(category, _)| category == &entry.category)
-        {
-            Some((_, count)) => *count += 1,
-            None => counts.push((entry.category.clone(), 1)),
-        }
-    }
-    counts
 }
 
 #[cfg(windows)]

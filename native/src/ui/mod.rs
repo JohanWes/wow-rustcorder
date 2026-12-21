@@ -13,6 +13,7 @@ mod autostart;
 pub mod damage_meter;
 pub mod filters;
 pub mod library;
+pub mod library_view;
 pub mod multipov;
 pub mod operational_actions;
 pub mod player;
@@ -347,7 +348,7 @@ pub const CATEGORIES: [(Category, &str, &str); 11] = [
     ),
     (
         Category::Dungeons,
-        "Dungeons (Classic)",
+        "Dungeons",
         "wr-category-dungeons-symbolic",
     ),
     (Category::Raids, "Raids", "wr-category-raids-symbolic"),

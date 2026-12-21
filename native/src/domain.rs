@@ -55,6 +55,38 @@ pub enum GameFlavor {
     Unknown(String),
 }
 
+/// The game a recording belongs to in the library's game switcher. Era and
+/// Classic PTR recordings are stored as `Classic`, so they share its view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryGame {
+    #[default]
+    Retail,
+    Classic,
+    Forever,
+}
+
+impl LibraryGame {
+    pub const ALL: [Self; 3] = [Self::Retail, Self::Classic, Self::Forever];
+
+    /// Unknown flavours are legacy recordings, which default to Retail.
+    pub fn of(flavor: &GameFlavor) -> Self {
+        match flavor {
+            GameFlavor::Retail | GameFlavor::Unknown(_) => Self::Retail,
+            GameFlavor::Classic | GameFlavor::Era => Self::Classic,
+            GameFlavor::Forever => Self::Forever,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Retail => "Retail",
+            Self::Classic => "Classic",
+            Self::Forever => "Forever",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
@@ -534,6 +566,19 @@ pub struct LibraryEntry {
 }
 
 impl LibraryEntry {
+    /// `None` for recordings that belong to every game: manual recordings
+    /// (always tagged Retail) and clips cut from them.
+    pub fn game(&self) -> Option<LibraryGame> {
+        let manual_clip = matches!(
+            &self.details,
+            ActivityDetails::Clip {
+                source_category: Category::Manual,
+                ..
+            }
+        );
+        (self.category != Category::Manual && !manual_clip).then(|| LibraryGame::of(&self.flavor))
+    }
+
     pub fn validate(&self) -> Result<(), DomainError> {
         if !self.details.matches_category(&self.category) {
             return Err(DomainError::CategoryDetailsMismatch {

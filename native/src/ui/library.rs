@@ -29,10 +29,11 @@ use libadwaita::prelude::*;
 
 use warcraft_rustcorder::coordinator::{AppSnapshot, Command};
 use warcraft_rustcorder::domain::{
-    ActivityDetails, Category, LibraryEntry, Outcome, RecordingId, StorageLimit,
+    ActivityDetails, Category, LibraryEntry, LibraryGame, Outcome, RecordingId, StorageLimit,
 };
 
 use super::filters::{self, Chip};
+use super::library_view::LibraryView;
 use super::{ActionSink, LayoutStore, ShellAction};
 
 const MAX_VISIBLE_SUGGESTIONS: usize = 100;
@@ -53,7 +54,7 @@ pub struct Selection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
     Raid,
-    /// One dungeon boss pull (Dungeons (Classic)).
+    /// One Classic-family dungeon boss pull (Dungeons).
     DungeonBoss,
     Dungeon,
     Pvp,
@@ -231,7 +232,8 @@ fn affixes_label(affixes: &[u32]) -> String {
 }
 
 /// Build one row per correlated activity of `category`, newest first.
-fn build_rows(snapshot: &AppSnapshot, category: &Category) -> Vec<Rc<RowModel>> {
+fn build_rows(snapshot: &AppSnapshot, view: &LibraryView) -> Vec<Rc<RowModel>> {
+    let category = &view.category;
     let by_id: HashMap<&RecordingId, &LibraryEntry> = snapshot
         .entries
         .iter()
@@ -245,7 +247,7 @@ fn build_rows(snapshot: &AppSnapshot, category: &Category) -> Vec<Rc<RowModel>> 
         .filter(|correlation| {
             by_id
                 .get(&correlation.primary_id)
-                .is_some_and(|entry| &entry.category == category)
+                .is_some_and(|entry| &entry.category == category && view.shows(entry))
         })
         .map(|correlation| {
             let primary = by_id
@@ -415,6 +417,7 @@ struct State {
     suggestions_active: Cell<bool>,
     rebuilding_store: Cell<bool>,
     category: RefCell<Option<Category>>,
+    game: Cell<Option<LibraryGame>>,
     /// A protect/tag/delete is in flight; the footer's buttons stay disabled
     /// until the authoritative snapshot arrives.
     mutation_pending: Cell<bool>,
@@ -636,6 +639,7 @@ impl Library {
                 suggestions_active: Cell::new(false),
                 rebuilding_store: Cell::new(false),
                 category: RefCell::new(None),
+                game: Cell::new(None),
                 mutation_pending: Cell::new(false),
                 storage: RefCell::new(String::new()),
                 menu_target: RefCell::new(None),
@@ -658,8 +662,8 @@ impl Library {
     /// Rebuild from the authoritative snapshot. Cheap when nothing relevant
     /// changed: unchanged rows keep their objects, and an unchanged table
     /// skips the store update.
-    pub fn apply(&self, snapshot: &AppSnapshot) {
-        self.inner.apply(snapshot);
+    pub fn apply(&self, snapshot: &AppSnapshot, view: &LibraryView) {
+        self.inner.apply(snapshot, view);
     }
 }
 
@@ -1142,12 +1146,13 @@ impl Inner {
 
     // --- snapshot application ----------------------------------------------
 
-    fn apply(self: &Rc<Self>, snapshot: &AppSnapshot) {
+    fn apply(self: &Rc<Self>, snapshot: &AppSnapshot, view: &LibraryView) {
         self.state.mutation_pending.set(false);
         *self.state.storage.borrow_mut() = storage_text(snapshot);
-        let category = snapshot.config.interface.selected_category.clone();
+        let category = view.category.clone();
         let previous = self.state.category.replace(Some(category.clone()));
-        let category_changed = previous.as_ref() != Some(&category);
+        let game_changed = self.state.game.replace(view.game) != view.game;
+        let category_changed = previous.as_ref() != Some(&category) || game_changed;
         if category_changed {
             // Categories in one family share their column set, so 2v2 to 3v3
             // keeps its columns, and the widths the user dragged them to.
@@ -1190,7 +1195,7 @@ impl Inner {
             .filter_map(Result::ok)
             .map(|object| (row_of(object.upcast_ref()).id.clone(), object))
             .collect();
-        let rows: Vec<BoxedAnyObject> = build_rows(snapshot, &category)
+        let rows: Vec<BoxedAnyObject> = build_rows(snapshot, view)
             .into_iter()
             .map(|row| match previous.get(&row.id) {
                 Some(object) if *object.borrow::<Rc<RowModel>>() == row => object.clone(),

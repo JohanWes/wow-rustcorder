@@ -1,78 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The category rail: product mark, status card, category rows with derived
-//! counts, and Settings at the bottom.
+//! The category rail: product mark, status card, game switcher, category rows
+//! with derived counts, and Settings at the bottom.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 
-use warcraft_rustcorder::coordinator::AppSnapshot;
-use warcraft_rustcorder::domain::Category;
+use warcraft_rustcorder::coordinator::{AppSnapshot, Command};
+use warcraft_rustcorder::domain::{Category, LibraryGame};
 
+use super::library_view::LibraryView;
 use super::status::StatusCard;
 use super::{ActionSink, CATEGORIES, ShellAction, icon_button};
-
-/// One category row as the rail renders it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowView {
-    pub category: Category,
-    pub count: usize,
-    pub visible: bool,
-    pub active: bool,
-}
-
-/// `hide_empty_categories` hides only zero-entry categories, only once the
-/// library holds any video; Manual stays visible while manual recording is on.
-/// Dungeons (Classic) shows only once a Classic, Era or Forever Logs folder is
-/// set, or once it holds recordings.
-pub fn rows(snapshot: &AppSnapshot) -> Vec<RowView> {
-    let total: usize = snapshot
-        .category_counts
-        .iter()
-        .map(|(_, count)| count)
-        .sum();
-    CATEGORIES
-        .iter()
-        .map(|(category, _, _)| {
-            let count = snapshot
-                .category_counts
-                .iter()
-                .find(|(candidate, _)| candidate == category)
-                .map_or(0, |(_, count)| *count);
-            let force_show = *category == Category::Manual && snapshot.config.manual.enabled;
-            let flavors = &snapshot.config.flavors;
-            let classic_set = [
-                &flavors.classic,
-                &flavors.classic_ptr,
-                &flavors.era,
-                &flavors.forever,
-            ]
-            .iter()
-            .any(|flavor| !flavor.log_dir.path.as_os_str().is_empty());
-            let shown_when_empty = !snapshot.config.interface.hide_empty_categories || total == 0;
-            let visible = if *category == Category::Dungeons {
-                count > 0 || (classic_set && shown_when_empty)
-            } else {
-                shown_when_empty || count > 0 || force_show
-            };
-            RowView {
-                category: category.clone(),
-                count,
-                visible,
-                active: snapshot.config.interface.selected_category == *category,
-            }
-        })
-        .collect()
-}
 
 pub struct Sidebar {
     pub widget: gtk4::Box,
     pub status_card: StatusCard,
+    switcher: gtk4::Box,
+    game_buttons: Vec<(LibraryGame, gtk4::ToggleButton)>,
+    /// The view's game, as last applied.
+    current_game: Rc<Cell<Option<LibraryGame>>>,
     list: gtk4::ListBox,
     rows: Vec<(Category, gtk4::ListBoxRow, gtk4::Label)>,
-    /// The snapshot's selected category, as last applied.
+    /// The view's category, as last applied.
     current: Rc<RefCell<Option<Category>>>,
     settings_warning: gtk4::Image,
 }
@@ -97,6 +49,34 @@ impl Sidebar {
 
         let status_card = StatusCard::new(Rc::clone(&sink));
         widget.append(&status_card.widget);
+
+        // Linked toggles, one per game; `apply` shows the view's games.
+        let switcher = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        switcher.add_css_class("linked");
+        switcher.set_homogeneous(true);
+        switcher.set_margin_start(12);
+        switcher.set_margin_end(12);
+        switcher.set_visible(false);
+        let current_game: Rc<Cell<Option<LibraryGame>>> = Rc::default();
+        let mut game_buttons: Vec<(LibraryGame, gtk4::ToggleButton)> = Vec::new();
+        for game in LibraryGame::ALL {
+            let button = gtk4::ToggleButton::with_label(game.label());
+            if let Some((_, first)) = game_buttons.first() {
+                button.set_group(Some(first));
+            }
+            let sink = Rc::clone(&sink);
+            let current_game = Rc::clone(&current_game);
+            // Both toggles of a group fire; only the newly active one counts,
+            // and not when `apply` activates the view's game.
+            button.connect_toggled(move |button| {
+                if button.is_active() && current_game.get() != Some(game) {
+                    sink(ShellAction::Command(Command::SetSelectedGame { game }));
+                }
+            });
+            switcher.append(&button);
+            game_buttons.push((game, button));
+        }
+        widget.append(&switcher);
 
         let list = gtk4::ListBox::new();
         list.add_css_class("navigation-sidebar");
@@ -154,11 +134,9 @@ impl Sidebar {
                 {
                     return;
                 }
-                sink(ShellAction::Command(
-                    warcraft_rustcorder::coordinator::Command::SetSelectedCategory {
-                        category: category.clone(),
-                    },
-                ));
+                sink(ShellAction::Command(Command::SetSelectedCategory {
+                    category: category.clone(),
+                }));
             });
         }
 
@@ -235,6 +213,9 @@ impl Sidebar {
         Self {
             widget,
             status_card,
+            switcher,
+            game_buttons,
+            current_game,
             list,
             rows,
             current,
@@ -242,68 +223,24 @@ impl Sidebar {
         }
     }
 
-    pub fn apply(&self, snapshot: &AppSnapshot) {
-        let views = rows(snapshot);
-        *self.current.borrow_mut() = Some(snapshot.config.interface.selected_category.clone());
-        for (view, (_, row, count)) in views.iter().zip(&self.rows) {
-            row.set_visible(view.visible);
-            count.set_label(&view.count.to_string());
-            if view.active {
+    pub fn apply(&self, snapshot: &AppSnapshot, view: &LibraryView) {
+        self.current_game.set(view.game);
+        self.switcher.set_visible(!view.games.is_empty());
+        for (game, button) in &self.game_buttons {
+            button.set_visible(view.games.contains(game));
+            if view.game == Some(*game) {
+                button.set_active(true);
+            }
+        }
+        *self.current.borrow_mut() = Some(view.category.clone());
+        for (row_view, (_, row, count)) in view.rows.iter().zip(&self.rows) {
+            row.set_visible(row_view.visible);
+            count.set_label(&row_view.count.to_string());
+            if row_view.category == view.category {
                 self.list.select_row(Some(row));
             }
         }
         self.settings_warning
             .set_visible(!snapshot.setup_problems.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use warcraft_rustcorder::config::Config;
-    use warcraft_rustcorder::domain::RecorderStatus;
-
-    fn snapshot(counts: Vec<(Category, usize)>, hide_empty: bool, manual: bool) -> AppSnapshot {
-        let mut config = Config::default();
-        config.interface.hide_empty_categories = hide_empty;
-        config.manual.enabled = manual;
-        let mut snapshot =
-            crate::ui::window::tests::snapshot_with(RecorderStatus::Ready, config, Vec::new());
-        snapshot.category_counts = counts;
-        snapshot
-    }
-
-    #[test]
-    fn hide_empty_hides_only_zero_categories_once_videos_exist() {
-        let visible = |snapshot: &AppSnapshot, category: Category| {
-            rows(snapshot)
-                .into_iter()
-                .find(|view| view.category == category)
-                .expect("row exists")
-                .visible
-        };
-        // An empty library hides nothing but Dungeons (Classic), which waits
-        // for a Classic, Era or Forever Logs folder.
-        let mut empty = snapshot(Vec::new(), true, false);
-        assert!(
-            rows(&empty)
-                .iter()
-                .all(|view| view.visible != (view.category == Category::Dungeons))
-        );
-        empty.config.flavors.forever.log_dir.path = "/wow/_forever_/Logs".into();
-        assert!(visible(&empty, Category::Dungeons));
-
-        let filled = snapshot(vec![(Category::Raids, 3)], true, false);
-        assert!(visible(&filled, Category::Raids));
-        assert!(!visible(&filled, Category::TwoVTwo));
-        assert!(!visible(&filled, Category::Manual));
-        // Hide empty categories also hides an empty Dungeons (Classic).
-        let mut filled = filled;
-        filled.config.flavors.era.log_dir.path = "/wow/_classic_era_/Logs".into();
-        assert!(!visible(&filled, Category::Dungeons));
-
-        // Manual stays while manual recording is enabled.
-        let manual = snapshot(vec![(Category::Raids, 3)], true, true);
-        assert!(visible(&manual, Category::Manual));
     }
 }

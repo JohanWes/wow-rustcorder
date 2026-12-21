@@ -100,8 +100,9 @@ available.
 For WoW Forever, enable the **Forever** row and choose
 `.../World of Warcraft/_forever_/Logs`. Forever addons can still start combat
 logging, so use a Forever auto-logging addon or type `/combatlog`. Classic,
-Era and Forever dungeon boss pulls go to **Dungeons (Classic)**, which shows once
-one of their Logs folders is set.
+Era and Forever dungeon boss pulls go to **Dungeons**. Once Logs folders of
+two games are set (Retail, Classic and Era, or Forever), a switcher under the
+status card picks which game's recordings the library shows.
 
 ## Development
 

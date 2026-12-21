@@ -17,7 +17,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    Category, Codec, DeathMarkerVisibility, MarkerVisibility, RaidDifficulty, StorageLimit, Theme,
+    Category, Codec, DeathMarkerVisibility, LibraryGame, MarkerVisibility, RaidDifficulty,
+    StorageLimit, Theme,
 };
 
 const CONFIG_VERSION: u32 = 1;
@@ -93,6 +94,23 @@ impl FlavorSettings {
             ("flavors.era", &self.era),
             ("flavors.forever", &self.forever),
         ]
+    }
+
+    /// Games with an enabled flavour whose Logs folder is set, in switcher
+    /// order.
+    pub fn configured_games(&self) -> Vec<LibraryGame> {
+        let set =
+            |flavor: &FlavorConfig| flavor.enabled && !flavor.log_dir.path.as_os_str().is_empty();
+        LibraryGame::ALL
+            .into_iter()
+            .filter(|game| match game {
+                LibraryGame::Retail => set(&self.retail) || set(&self.retail_ptr),
+                LibraryGame::Classic => {
+                    set(&self.classic) || set(&self.classic_ptr) || set(&self.era)
+                }
+                LibraryGame::Forever => set(&self.forever),
+            })
+            .collect()
     }
 
     /// Windows executables of the enabled flavors, so the recorder never
@@ -273,6 +291,8 @@ pub struct InterfaceSettings {
     pub encounter_markers: MarkerVisibility,
     pub round_markers: MarkerVisibility,
     pub selected_category: Category,
+    /// The game switcher's choice; only applies while the switcher shows.
+    pub selected_game: LibraryGame,
     pub minimize_to_tray: bool,
     pub close_to_tray: bool,
     pub start_minimized: bool,
@@ -291,6 +311,7 @@ impl Default for InterfaceSettings {
             encounter_markers: MarkerVisibility::Visible,
             round_markers: MarkerVisibility::Visible,
             selected_category: Category::ThreeVThree,
+            selected_game: LibraryGame::Retail,
             // Windows minimizes to the taskbar, so Win+D can restore it.
             minimize_to_tray: !cfg!(windows),
             close_to_tray: true,

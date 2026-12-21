@@ -254,7 +254,6 @@ fn empty_snapshot() -> AppSnapshot {
     AppSnapshot {
         entries: Arc::new(Vec::new()),
         correlations: Arc::new(Vec::new()),
-        category_counts: Vec::new(),
         status: RecorderStatus::SetupRequired,
         active: None,
         config: Config::default(),

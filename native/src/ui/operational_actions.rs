@@ -33,14 +33,14 @@ pub struct ManualView {
     pub elapsed_anchor_ms: Option<i64>,
 }
 
-pub fn manual_view(snapshot: &AppSnapshot) -> ManualView {
+/// `category` is the one on screen, which may be a fallback for the saved one.
+pub fn manual_view(snapshot: &AppSnapshot, category: &Category) -> ManualView {
     let manual_active = matches!(
         snapshot.status,
         RecorderStatus::Recording { manual: true, .. }
     );
     ManualView {
-        visible: snapshot.config.interface.selected_category == Category::Manual
-            && snapshot.config.manual.enabled,
+        visible: *category == Category::Manual && snapshot.config.manual.enabled,
         // Starting arms the recorder when WoW is not running.
         start_enabled: matches!(
             snapshot.status,
@@ -124,8 +124,8 @@ impl ManualBar {
         bar
     }
 
-    pub fn apply(&self, snapshot: &AppSnapshot) {
-        let view = manual_view(snapshot);
+    pub fn apply(&self, snapshot: &AppSnapshot, category: &Category) {
+        let view = manual_view(snapshot, category);
         self.widget.set_visible(view.visible);
         self.start.set_visible(!view.stop_visible);
         self.start.set_sensitive(view.start_enabled);
@@ -431,19 +431,21 @@ mod tests {
     use super::*;
     use warcraft_rustcorder::config::Config;
 
-    fn snapshot(status: RecorderStatus, selected: Category, manual: bool) -> AppSnapshot {
+    fn view(status: RecorderStatus, category: Category, manual: bool) -> ManualView {
         let mut config = Config::default();
-        config.interface.selected_category = selected;
         config.manual.enabled = manual;
-        crate::ui::window::tests::snapshot_with(status, config, Vec::new())
+        manual_view(
+            &crate::ui::window::tests::snapshot_with(status, config, Vec::new()),
+            &category,
+        )
     }
 
     #[test]
     fn manual_bar_is_gated_and_shows_stop_only_for_a_manual_recording() {
         // Idle: Start in the Manual category, only with manual recording on.
-        let idle = manual_view(&snapshot(RecorderStatus::Ready, Category::Manual, true));
+        let idle = view(RecorderStatus::Ready, Category::Manual, true);
         assert!(idle.visible && idle.start_enabled && !idle.stop_visible);
-        assert!(!manual_view(&snapshot(RecorderStatus::Ready, Category::Manual, false)).visible);
+        assert!(!view(RecorderStatus::Ready, Category::Manual, false).visible);
 
         let manual = RecorderStatus::Recording {
             category: Category::Manual,
@@ -452,10 +454,10 @@ mod tests {
             manual: true,
             test: false,
         };
-        let view = manual_view(&snapshot(manual, Category::Manual, true));
-        assert!(view.visible && view.stop_visible);
-        assert!(!view.start_enabled);
-        assert_eq!(view.elapsed_anchor_ms, Some(42));
+        let recording = view(manual, Category::Manual, true);
+        assert!(recording.visible && recording.stop_visible);
+        assert!(!recording.start_enabled);
+        assert_eq!(recording.elapsed_anchor_ms, Some(42));
 
         // An automatic recording in progress never shows manual Stop.
         let automatic = RecorderStatus::Recording {
@@ -465,10 +467,10 @@ mod tests {
             manual: false,
             test: false,
         };
-        let view = manual_view(&snapshot(automatic, Category::Manual, true));
-        assert!(!view.stop_visible);
-        assert!(!view.start_enabled);
-        assert_eq!(view.elapsed_anchor_ms, None);
+        let recording = view(automatic, Category::Manual, true);
+        assert!(!recording.stop_visible);
+        assert!(!recording.start_enabled);
+        assert_eq!(recording.elapsed_anchor_ms, None);
     }
 
     #[test]

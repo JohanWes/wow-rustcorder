@@ -14,11 +14,12 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use warcraft_rustcorder::coordinator::{AppSnapshot, Command, CoordinatorHandle};
-use warcraft_rustcorder::domain::{Category, RecoveryAction};
+use warcraft_rustcorder::domain::{Category, LibraryEntry, RecoveryAction};
 
 use warcraft_rustcorder::domain::RecorderStatus;
 
 use super::library::{Library, Selection};
+use super::library_view::LibraryView;
 use super::operational_actions::{
     ManualBar, present_release_notes, present_test_dialog, present_update_dialog, release_notes,
 };
@@ -46,10 +47,9 @@ pub struct ProblemBanner {
     pub action: Option<RecoveryAction>,
 }
 
-pub fn content_view(snapshot: &AppSnapshot) -> ContentView {
-    let selected = &snapshot.config.interface.selected_category;
+pub fn content_view(snapshot: &AppSnapshot, library: &LibraryView) -> ContentView {
     ContentView {
-        title: category_label(selected).to_owned(),
+        title: category_label(&library.category).to_owned(),
         setup_banner: snapshot
             .setup_problems
             .first()
@@ -521,18 +521,19 @@ impl Shell {
         super::apply_theme(snapshot.config.interface.theme);
         self.sync_start_with_system(snapshot.config.interface.start_with_system);
 
-        self.sidebar.apply(snapshot);
+        let library = LibraryView::of(snapshot);
+        self.sidebar.apply(snapshot, &library);
         self.sidebar.status_card.apply(snapshot);
 
-        let view = content_view(snapshot);
+        let view = content_view(snapshot, &library);
         self.title.set_title(&view.title);
         self.nav_page.set_title(&view.title);
         // The player consumes the snapshot first so selection callbacks fired
         // by the library rebuild resolve against current entries.
         self.player.apply_snapshot(snapshot);
-        self.library.apply(snapshot);
-        self.manual_bar.apply(snapshot);
-        self.notice_new_clips(snapshot);
+        self.library.apply(snapshot, &library);
+        self.manual_bar.apply(snapshot, &library.category);
+        self.notice_new_clips(snapshot, &library);
 
         *self.latest_snapshot.borrow_mut() = Some(Arc::clone(snapshot));
         if let Some(settings) = self.settings.borrow().as_ref() {
@@ -575,21 +576,32 @@ impl Shell {
 
     /// Clips are only ever added by a finished clip job, so a larger count
     /// than the previous snapshot's means one was just saved.
-    fn notice_new_clips(&self, snapshot: &AppSnapshot) {
-        let count = snapshot
-            .category_counts
+    fn notice_new_clips(&self, snapshot: &AppSnapshot, library: &LibraryView) {
+        let mut clips = snapshot
+            .entries
             .iter()
-            .find(|(category, _)| *category == Category::Clip)
-            .map_or(0, |(_, count)| *count);
+            .filter(|entry| entry.category == Category::Clip);
+        // Entries are newest first, and a clip starts when it was cut.
+        let newest = clips.next();
+        let count = usize::from(newest.is_some()) + clips.count();
         let previous = self.clip_count.replace(Some(count));
         if previous.is_none_or(|previous| count <= previous) {
             return;
         }
         let toast = adw::Toast::new("Clip saved");
-        if snapshot.config.interface.selected_category != Category::Clip {
+        // Show switches to the clip's game, which may change before a click.
+        let switch_game = newest
+            .and_then(LibraryEntry::game)
+            .filter(|_| library.game.is_some());
+        if library.category != Category::Clip
+            || switch_game.is_some_and(|game| library.game != Some(game))
+        {
             toast.set_button_label(Some("Show"));
             let sink = Rc::clone(&self.sink);
             toast.connect_button_clicked(move |_| {
+                if let Some(game) = switch_game {
+                    sink(ShellAction::Command(Command::SetSelectedGame { game }));
+                }
                 sink(ShellAction::Command(Command::SetSelectedCategory {
                     category: Category::Clip,
                 }));
@@ -894,20 +906,9 @@ pub(crate) mod tests {
         config: Config,
         entries: Vec<LibraryEntry>,
     ) -> AppSnapshot {
-        let mut category_counts: Vec<(Category, usize)> = Vec::new();
-        for entry in &entries {
-            match category_counts
-                .iter_mut()
-                .find(|(category, _)| category == &entry.category)
-            {
-                Some((_, count)) => *count += 1,
-                None => category_counts.push((entry.category.clone(), 1)),
-            }
-        }
         AppSnapshot {
             entries: Arc::new(entries),
             correlations: Arc::new(Vec::<CorrelatedActivity>::new()),
-            category_counts,
             status,
             active: None,
             config,
