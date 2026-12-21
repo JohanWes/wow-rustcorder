@@ -1083,17 +1083,23 @@ impl Settings {
     /// recorder warning, storage usage, advanced-logging warnings, and the
     /// Apply confirmation.
     pub fn apply_snapshot(&self, snapshot: &AppSnapshot) {
-        // Settings never owns the release-notes acknowledgement and the
-        // coordinator overwrites it on save; follow its value, or a save made
-        // from a dialog opened via "What's new" never matches and Apply sticks.
-        let seen = &snapshot.config.last_seen_version;
-        self.draft.borrow_mut().last_seen_version.clone_from(seen);
-        self.baseline
-            .borrow_mut()
-            .last_seen_version
-            .clone_from(seen);
+        // Settings never owns the release-notes acknowledgement or the portal
+        // token and the coordinator overwrites both on save; follow its
+        // values, or a save made from a dialog opened via "What's new" never
+        // matches and Apply sticks.
+        let follow = |config: &mut Config| {
+            config
+                .last_seen_version
+                .clone_from(&snapshot.config.last_seen_version);
+            config
+                .capture
+                .capture_target_token
+                .clone_from(&snapshot.config.capture.capture_target_token);
+        };
+        follow(&mut self.draft.borrow_mut());
+        follow(&mut self.baseline.borrow_mut());
         if let Some((sent, _)) = self.pending.borrow_mut().as_mut() {
-            sent.last_seen_version.clone_from(seen);
+            follow(sent);
         }
         let reason = unsafe_reason(snapshot);
         let pending = self.pending.borrow().clone();

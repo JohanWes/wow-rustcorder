@@ -749,6 +749,7 @@ impl Coordinator {
             return;
         }
         self.config.capture.capture_target_token = Some(token);
+        self.dirty = true;
         if let Err(error) = self.config.save(&self.setup.config_path) {
             self.push_problem(
                 "The capture target could not be saved.",
@@ -1629,6 +1630,12 @@ impl Coordinator {
         // up -- its buttons open Settings -- so honouring the draft here
         // replays the notes on every save.
         draft.last_seen_version = self.config.last_seen_version.clone();
+        // Nor the portal token: a target picked while the dialog is open is
+        // newer than the draft.
+        draft
+            .capture
+            .capture_target_token
+            .clone_from(&self.config.capture.capture_target_token);
         let problems = draft.validate();
         if !problems.is_empty() {
             self.setup_problems = problems;
