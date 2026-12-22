@@ -196,6 +196,21 @@ of a 3440x1440 test pattern at 60 fps, AV1 at 20 Mbps, one audio source:
 | VRAM / GTT, 15 s buffer | 105 / 70 MiB | 95 / 55 MiB |
 | Finishing a 30 s recording | 102 ms, written twice | 1 ms, written once |
 
+In WoW Forever on the real desktop (3440x1440, HDR, vsync at 175 Hz, standing
+still, AV1, 15 s buffer), four phases of 20 s each, five without a recorder:
+
+| | none | gpu-screen-recorder | wr-capture |
+|---|---|---|---|
+| Frame rate | 175 | 175 | 175 |
+| 1% low, FPS | 141 ± 3 | 136 ± 4 | 139 ± 6 |
+| Graphics card power | 142 ± 2 W | 183 ± 1 W | 165 ± 1 W |
+| Recorder CPU (one core) | | 1.7% | 1.5% |
+| KWin CPU (one core) | 5.6% | 7.6% | 7.1% |
+
+The game stayed at the display's limit, so this shows no cost in frame rate
+there, not what recording costs a game that is limited by the GPU. Setting the
+`vsync` CVar from an addon did not lift the limit.
+
 - The encoder's load reads higher (73% against 37%) because the GPU runs it at
   half the clock for the same work.
 - FFmpeg's `fast` AAC coder and mixing every 20 ms instead of 10 took the audio
