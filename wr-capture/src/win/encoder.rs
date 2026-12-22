@@ -6,6 +6,7 @@
 //! hides the difference and returns whatever packets are ready.
 
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -16,9 +17,10 @@ use windows::core::{GUID, Interface, PWSTR};
 
 use super::convert::Frame;
 use super::fail;
+use crate::mp4::has_parameter_sets;
 use crate::packet::{Packet, VideoCodec};
 
-pub const AUDIO_RATE: u32 = 48_000;
+const AUDIO_RATE: u32 = crate::mixer::RATE as u32;
 const AUDIO_BYTES_PER_SECOND: u32 = 20_000; // 160 kbps
 
 pub struct Encoder {
@@ -242,7 +244,7 @@ impl Encoder {
         Self::begin(transform, is_async, codec_api, Some(codec), manager)
     }
 
-    /// The system AAC encoder, emitting ADTS frames.
+    /// The system AAC encoder, emitting raw frames.
     pub fn aac() -> Result<Self, String> {
         let transform: IMFTransform =
             unsafe { CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER) }
@@ -268,7 +270,7 @@ impl Encoder {
                 .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BYTES_PER_SECOND)
                 .map_err(fail("AAC type"))?;
             output
-                .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 1)
+                .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
                 .map_err(fail("AAC type"))?;
             transform
                 .SetOutputType(0, &output, 0)
@@ -510,7 +512,7 @@ impl Encoder {
                 video: false,
                 key: true,
                 pts,
-                data,
+                data: Arc::new(data),
             });
         };
         // Readers need the parameter sets (AV1: sequence header) in-band on
@@ -529,7 +531,7 @@ impl Encoder {
             video: true,
             key,
             pts,
-            data,
+            data: Arc::new(data),
         })
     }
 }
@@ -643,21 +645,4 @@ fn sequence_header(output: &IMFMediaType) -> Option<Vec<u8>> {
         blob.drain(..4);
     }
     Some(blob)
-}
-
-/// Whether an access unit carries an SPS (H.264), VPS (HEVC) or sequence
-/// header OBU (AV1).
-fn has_parameter_sets(data: &[u8], codec: VideoCodec) -> bool {
-    if codec == VideoCodec::Av1 {
-        return crate::mkv::has_sequence_header(data);
-    }
-    // Parameter sets lead the access unit.
-    data[..data.len().min(512)].windows(4).any(|window| {
-        window[..3] == [0, 0, 1]
-            && match codec {
-                VideoCodec::H264 => window[3] & 0x1F == 7,
-                VideoCodec::Hevc => (window[3] >> 1) & 0x3F == 32,
-                VideoCodec::Av1 => false,
-            }
-    })
 }

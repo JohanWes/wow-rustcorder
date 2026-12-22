@@ -41,6 +41,8 @@ modules:
 
   - modules/clapper.yml
 
+  - modules/wr-capture.yml
+
   - name: warcraft-rustcorder
     buildsystem: simple
     build-options:

@@ -23,7 +23,7 @@ use libadwaita::prelude::*;
 use warcraft_rustcorder::config::{AuthorizedPath, Config, ValidationProblem};
 use warcraft_rustcorder::coordinator::{AppSnapshot, Command};
 use warcraft_rustcorder::domain::{Codec, RaidDifficulty, RecorderStatus, StorageLimit, Theme};
-use warcraft_rustcorder::recorder::{AudioDevice, Recorder};
+use warcraft_rustcorder::recorder::{AudioDevice, Backend, audio_devices};
 use warcraft_rustcorder::storage::now_unix_ms;
 
 use super::operational_actions::present_reselect_dialog;
@@ -134,6 +134,15 @@ pub static CAPTURE_SWITCHES: [SwitchSpec; 1] = [SwitchSpec {
     get: |config| config.capture.capture_cursor,
     set: |config, value| config.capture.capture_cursor = value,
 }];
+
+#[cfg(unix)]
+static BUILT_IN_RECORDER: SwitchSpec = SwitchSpec {
+    field: "capture.built_in_recorder",
+    title: "Built-in recorder (experimental)",
+    subtitle: "Records without gpu-screen-recorder. AMD and Intel graphics only.",
+    get: |config| config.capture.built_in_recorder,
+    set: |config, value| config.capture.built_in_recorder = value,
+};
 
 /// Rail order: raids, dungeons, arena sizes, skirmish, shuffle, battlegrounds,
 /// challenge modes.
@@ -672,6 +681,8 @@ impl Settings {
         for spec in &CAPTURE_SWITCHES {
             capture_group.add(&switch_row(spec, &draft, &registry, &refresh));
         }
+        #[cfg(unix)]
+        capture_group.add(&switch_row(&BUILT_IN_RECORDER, &draft, &registry, &refresh));
         capture_page.add(&capture_group);
 
         let target_group = adw::PreferencesGroup::new();
@@ -1218,14 +1229,17 @@ impl Settings {
         let group = self.audio_group.clone();
         group.set_description(Some("Loading audio devices…"));
         gtk4::glib::spawn_future_local(async move {
-            let result = gtk4::gio::spawn_blocking(|| Recorder::new().audio_devices())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(warcraft_rustcorder::recorder::RecorderError::SpawnFailed {
-                        message: "audio discovery crashed".to_owned(),
-                        log_tail: String::new(),
-                    })
-                });
+            let backend = Backend::of(&draft.borrow().capture);
+            let result = gtk4::gio::spawn_blocking(move || {
+                audio_devices(backend, Path::new(backend.binary()))
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(warcraft_rustcorder::recorder::RecorderError::SpawnFailed {
+                    message: "audio discovery crashed".to_owned(),
+                    log_tail: String::new(),
+                })
+            });
             let devices = match result {
                 Ok(devices) => {
                     group.set_description(Some(

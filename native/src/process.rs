@@ -3,8 +3,8 @@
 //! Checked signal/termination helpers for spawned children, plus the bounded
 //! log tail their failures are reported with.
 //!
-//! Rust's `Child` can only SIGKILL, so the SIGINT that lets GSR and FFmpeg
-//! finish their files goes through `libc::kill` here. Windows has no SIGINT
+//! Rust's `Child` can only SIGKILL, so the SIGINT that lets the recorder and
+//! FFmpeg finish their files goes through `libc::kill` here. Windows has no SIGINT
 //! for another process: `wr-capture` finishes when its stdin closes, which
 //! the recorder does before terminating it.
 

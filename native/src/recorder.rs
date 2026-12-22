@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! gpu-screen-recorder lifecycle adapter.
+//! Capture child lifecycle adapter.
 //!
-//! One long-lived GSR replay-buffer child, at most one active recording, and
-//! GSR's `-ipc` socket: one JSON request per line (`save-replay` sized to the
-//! pre-roll, `start-replay-recording`, `stop-replay-recording`), answered by
-//! replies that carry the saved paths. `poll` drains them without blocking.
+//! One long-lived child that keeps a replay buffer, at most one active
+//! recording, and one JSON request per line, answered by JSON reply lines that
+//! `poll` drains without blocking. There are two such children:
+//!
+//! - gpu-screen-recorder, over its `-ipc` socket: `save-replay` sized to the
+//!   pre-roll plus `start-replay-recording` and `stop-replay-recording`, which
+//!   leave two Matroska files to join.
+//! - Our own `wr-capture`, over stdin and stdout: `start-recording` and
+//!   `stop-recording`, which leave one finished MP4. The only one on Windows.
+//!
 //!
 //! - Restart delays are 2, 4, 8, 16, then capped 30 seconds indefinitely. The
 //!   attempt counter resets on a deliberate `arm`, or when the child that
@@ -13,18 +19,13 @@
 //!   an occasional exit during a long session starts over at 2 seconds.
 //! - Crash recovery of interrupted recordings is not Recorder's job; it keeps
 //!   no persistent state.
-//!
-//! On Windows the child is `wr-capture`, which speaks the same JSON lines over
-//! its stdin/stdout instead of a socket. Closing its stdin stands in for
-//! SIGINT: it finishes any open file and exits.
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -35,12 +36,38 @@ use crate::domain::{Category, Codec, RecordingId};
 use crate::process;
 use crate::storage::now_unix_ms;
 
+/// The process that captures the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Gsr,
+    WrCapture,
+}
+
+impl Backend {
+    pub fn of(settings: &CaptureSettings) -> Self {
+        if cfg!(windows) || settings.built_in_recorder {
+            Self::WrCapture
+        } else {
+            Self::Gsr
+        }
+    }
+
+    /// The executable; Windows resolves the bare name in the app's folder first.
+    pub fn binary(self) -> &'static str {
+        match self {
+            Self::Gsr => "gpu-screen-recorder",
+            Self::WrCapture => "wr-capture",
+        }
+    }
+}
+
 /// Everything Recorder needs to arm a capture session, assembled by the
 /// coordinator from validated configuration.
 #[derive(Clone, Debug)]
 pub struct CaptureConfig {
-    /// GSR executable; the production value is `gpu-screen-recorder` on PATH.
-    pub gsr_binary: PathBuf,
+    pub backend: Backend,
+    /// The backend's executable; tests replace it with a fake.
+    pub binary: PathBuf,
     /// App-private directory for the portal token and recorder log.
     pub data_dir: PathBuf,
     /// GSR's IPC socket. Unix socket paths are limited to 107 bytes, so this
@@ -73,6 +100,9 @@ pub struct CaptureArtifacts {
     /// GSR-saved replay pre-roll; missing falls back to regular-only.
     pub replay: Option<PathBuf>,
     pub regular: PathBuf,
+    /// Set when `regular` already is the finished MP4, pre-roll included: how
+    /// much of it lies before `regular_started_at_ms`.
+    pub finished_lead_in_ms: Option<u64>,
     pub regular_started_at_ms: i64,
     pub regular_stopped_at_ms: i64,
 }
@@ -107,7 +137,7 @@ pub enum RecorderError {
     /// GSR produced no regular recording within the bounded wait.
     MissingRegularArtifact,
     InvalidSettings(String),
-    /// Portal selection was denied/cancelled (GSR exit code 60).
+    /// Portal selection was denied/cancelled (exit code 60).
     SelectionDenied {
         log_tail: String,
     },
@@ -128,6 +158,12 @@ impl From<io::Error> for RecorderError {
 pub enum RecorderEvent {
     ChildExited {
         code: Option<i32>,
+        log_tail: String,
+    },
+    /// The user closed or refused the screen-share dialog. Nothing restarts
+    /// the child, or the dialog would keep coming back.
+    SelectionDenied {
+        log_tail: String,
     },
     RestartScheduled {
         attempt: u32,
@@ -182,13 +218,7 @@ impl Default for Timeouts {
     }
 }
 
-/// The capture child; Windows resolves the bare name in the app's folder first.
-pub const RECORDER_BINARY: &str = if cfg!(windows) {
-    "wr-capture"
-} else {
-    "gpu-screen-recorder"
-};
-const GSR_EXIT_SELECTION_DENIED: i32 = 60;
+const EXIT_SELECTION_DENIED: i32 = 60;
 const MAX_RESTART_DELAY_SECONDS: u64 = 30;
 /// A child that ran this long before exiting was not crash-looping.
 const STABLE_CHILD: Duration = Duration::from_secs(60);
@@ -200,7 +230,7 @@ const TOKEN_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// start is younger than this; after that no recording exists.
 const START_GRACE: Duration = Duration::from_secs(1);
 const IPC_CONNECT_RETRY: Duration = Duration::from_millis(25);
-/// GSR logs this once the portal stream is live and frames can flow.
+/// The child logs this once the portal stream is live and frames can flow.
 const CAPTURE_STARTED_MARKER: &str = "pipewire negotiation finished";
 const CAPTURE_START_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -212,17 +242,13 @@ enum CaptureStart {
     Started,
 }
 
-/// The connection to GSR's `-ipc` socket. Requests are tiny and the socket is
-/// otherwise idle, so writes on the nonblocking stream never wait.
+/// The connection to the child: its `-ipc` socket or its stdin and stdout.
+/// Requests are tiny and the pipe is otherwise idle, so writes never wait.
 struct Ipc {
-    #[cfg(unix)]
-    stream: UnixStream,
-    /// `None` once closed to make the child finish and exit.
-    #[cfg(windows)]
-    stdin: Option<std::process::ChildStdin>,
-    /// Stdout chunks from a reader thread, which disconnects at EOF.
-    #[cfg(windows)]
-    stdout: std::sync::mpsc::Receiver<Vec<u8>>,
+    /// `None` once closed, which makes `wr-capture` finish and exit.
+    writer: Option<Box<dyn Write + Send>>,
+    /// Chunks from a reader thread, which disconnects at EOF.
+    incoming: Receiver<Vec<u8>>,
     buf: Vec<u8>,
     next_id: i64,
 }
@@ -236,36 +262,34 @@ struct Reply {
 }
 
 impl Ipc {
-    #[cfg(windows)]
-    fn attach(child: &mut Child) -> Option<Self> {
-        let stdin = child.stdin.take()?;
-        let mut stdout = child.stdout.take()?;
-        let (sender, receiver) = std::sync::mpsc::channel();
+    fn new(mut reader: impl Read + Send + 'static, writer: impl Write + Send + 'static) -> Self {
+        let (sender, incoming) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
-            while let Ok(read @ 1..) = stdout.read(&mut chunk) {
-                if sender.send(chunk[..read].to_vec()).is_err() {
-                    break;
+            loop {
+                match reader.read(&mut chunk) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Ok(read @ 1..) if sender.send(chunk[..read].to_vec()).is_ok() => {}
+                    _ => break,
                 }
             }
         });
-        Some(Self {
-            stdin: Some(stdin),
-            stdout: receiver,
+        Self {
+            writer: Some(Box::new(writer)),
+            incoming,
             buf: Vec::new(),
             next_id: 0,
-        })
+        }
+    }
+
+    fn attach(child: &mut Child) -> Option<Self> {
+        Some(Self::new(child.stdout.take()?, child.stdin.take()?))
     }
 
     #[cfg(unix)]
     fn connect(path: &Path) -> Option<Self> {
-        let stream = UnixStream::connect(path).ok()?;
-        stream.set_nonblocking(true).ok()?;
-        Some(Self {
-            stream,
-            buf: Vec::new(),
-            next_id: 0,
-        })
+        let stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+        Some(Self::new(stream.try_clone().ok()?, stream))
     }
 
     fn send(&mut self, name: &str, data: Option<Value>) -> io::Result<i64> {
@@ -277,50 +301,31 @@ impl Ipc {
         }
         let mut line = request.to_string().into_bytes();
         line.push(b'\n');
-        #[cfg(unix)]
-        self.stream.write_all(&line)?;
-        #[cfg(windows)]
-        self.stdin
+        self.writer
             .as_mut()
             .ok_or(io::ErrorKind::BrokenPipe)?
             .write_all(&line)?;
-        tracing::info!(id, name, "sent GSR request");
+        tracing::info!(id, name, "sent recorder request");
         Ok(id)
     }
 
-    /// Append every complete reply line to `replies`; `Err` once GSR closed
-    /// the socket or it failed. Replies read before that are still appended.
+    /// Append every complete reply line to `replies`; `Err` once the child
+    /// closed the connection. Replies read before that are still appended.
     fn drain(&mut self, replies: &mut Vec<Reply>) -> io::Result<()> {
         let result = self.read_available();
         while let Some(end) = self.buf.iter().position(|&byte| byte == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=end).collect();
             match serde_json::from_slice::<Reply>(&line) {
                 Ok(reply) => replies.push(reply),
-                Err(error) => tracing::warn!(%error, "ignored a malformed GSR reply"),
+                Err(error) => tracing::warn!(%error, "ignored a malformed recorder reply"),
             }
         }
         result
     }
 
-    #[cfg(unix)]
     fn read_available(&mut self) -> io::Result<()> {
-        let mut chunk = [0u8; 4096];
         loop {
-            match self.stream.read(&mut chunk) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(read) => self.buf.extend_from_slice(&chunk[..read]),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn read_available(&mut self) -> io::Result<()> {
-        use std::sync::mpsc::TryRecvError;
-        loop {
-            match self.stdout.try_recv() {
+            match self.incoming.try_recv() {
                 Ok(chunk) => self.buf.extend_from_slice(&chunk),
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => {
@@ -331,32 +336,30 @@ impl Ipc {
     }
 }
 
-/// Ask the child to finish its files and exit: SIGINT for GSR, closing stdin
-/// for `wr-capture`.
+/// Ask the child to finish its files and exit: closing stdin does it for
+/// `wr-capture`, SIGINT for GSR, whose socket stays open for its last replies.
 fn interrupt(child: &Child, ipc: Option<&mut Ipc>) {
+    if let Some(ipc) = ipc {
+        ipc.writer = None;
+    }
     #[cfg(unix)]
-    {
-        let _ = ipc;
-        let _ = process::send_signal(child, libc::SIGINT);
-    }
+    let _ = process::send_signal(child, libc::SIGINT);
     #[cfg(windows)]
-    {
-        let _ = child;
-        if let Some(ipc) = ipc {
-            ipc.stdin = None;
-        }
-    }
+    let _ = child;
 }
 
 struct ActiveCapture {
     id: RecordingId,
     regular_started_at_ms: i64,
     begun_at: Instant,
-    /// The unanswered `save-replay` request; `None` once it was answered or
-    /// when the pre-roll is zero.
+    /// The unanswered request for the pre-roll (`save-replay`, or
+    /// `start-recording` itself); `None` once it was answered or when GSR has
+    /// none to save.
     save_id: Option<i64>,
     replay_deadline: Instant,
-    replay: Option<PathBuf>,
+    /// Its answer: the replay's path from GSR, the lead-in's length in ms
+    /// from `wr-capture`.
+    pre_roll: Option<String>,
 }
 
 /// A requested end whose replies have not all arrived yet. `poll` resolves it
@@ -454,10 +457,11 @@ impl Recorder {
                 "audio device IDs must not contain '|'".to_string(),
             ));
         }
+        let binary = config.backend.binary();
         // Check the replacement binary before touching a live capture. The
         // remaining setup errors occur only after the deliberate replacement
         // begins; invalid settings and an unavailable binary do not disarm.
-        let version = process::command(&config.gsr_binary)
+        let version = process::command(&config.binary)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -466,13 +470,13 @@ impl Recorder {
             Ok(status) if status.success() => {}
             Ok(status) => {
                 return Err(RecorderError::SpawnFailed {
-                    message: format!("{RECORDER_BINARY} --version failed: {status}"),
+                    message: format!("{binary} --version failed: {status}"),
                     log_tail: String::new(),
                 });
             }
             Err(error) => {
                 return Err(RecorderError::SpawnFailed {
-                    message: format!("{RECORDER_BINARY} not available: {error}"),
+                    message: format!("{binary} not available: {error}"),
                     log_tail: String::new(),
                 });
             }
@@ -532,43 +536,42 @@ impl Recorder {
             .append(true)
             .open(Self::log_path(config))?;
         let log_start = log.metadata()?.len();
-        let mut command = process::command(&config.gsr_binary);
+        let binary = config.backend.binary();
+        let mut command = process::command(&config.binary);
         // Stable Flatpak constrains the GTK process allocator arenas for its
         // RSS gate; the recorder must retain its own defaults.
         command.env_remove("MALLOC_ARENA_MAX");
-        #[cfg(unix)]
-        command
-            .args(build_gsr_args(config))
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?));
-        #[cfg(windows)]
-        command
-            .args(build_wr_capture_args(config))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
+        match config.backend {
+            Backend::Gsr => command
+                .args(build_gsr_args(config))
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone()?)),
+            Backend::WrCapture => command
+                .args(build_wr_capture_args(config))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        };
         command.stderr(Stdio::from(log));
         let mut child = command
             .spawn()
             .map_err(|error| RecorderError::SpawnFailed {
-                message: format!("failed to spawn gpu-screen-recorder: {error}"),
+                message: format!("failed to spawn {binary}: {error}"),
                 log_tail: String::new(),
             })?;
 
         // GSR binds the socket before the portal dialog, so connected does
         // not mean capturing; healthy is alive and connected at the deadline.
         let deadline = Instant::now() + self.timeouts.arm_stability;
-        #[cfg(unix)]
-        let mut ipc = None;
-        #[cfg(windows)]
-        let ipc = Ipc::attach(&mut child);
+        #[cfg_attr(windows, expect(unused_mut))]
+        let mut ipc = Ipc::attach(&mut child);
         loop {
             if let Some(status) = child.try_wait()? {
                 let log_tail = process::read_log_tail(&Self::log_path(config));
-                if status.code() == Some(GSR_EXIT_SELECTION_DENIED) {
+                if status.code() == Some(EXIT_SELECTION_DENIED) {
                     return Err(RecorderError::SelectionDenied { log_tail });
                 }
                 return Err(RecorderError::SpawnFailed {
-                    message: format!("{RECORDER_BINARY} exited immediately: {status}"),
+                    message: format!("{binary} exited immediately: {status}"),
                     log_tail,
                 });
             }
@@ -584,7 +587,7 @@ impl Recorder {
         let Some(ipc) = ipc else {
             let _ = process::terminate(&mut child, self.timeouts.exit_grace);
             return Err(RecorderError::SpawnFailed {
-                message: format!("{RECORDER_BINARY} IPC did not come up"),
+                message: format!("{binary} IPC did not come up"),
                 log_tail: process::read_log_tail(&Self::log_path(config)),
             });
         };
@@ -592,7 +595,7 @@ impl Recorder {
         self.ipc = Some(ipc);
         self.spawned_at = Some(Instant::now());
         self.log_start = log_start;
-        // Windows' wr-capture has no portal step and logs elsewhere.
+        // Windows has no portal step.
         self.capture_start = if cfg!(unix) {
             CaptureStart::Waiting
         } else {
@@ -614,13 +617,22 @@ impl Recorder {
         }
         self.live_child()?;
         let regular_started_at_ms = now_unix_ms();
-        let seconds = request.requested_replay_ms.div_ceil(1_000);
-        let save_id = if seconds > 0 {
-            Some(self.send("save-replay", Some(json!({ "seconds": seconds })))?)
-        } else {
-            None
+        let save_id = match self.backend() {
+            Backend::Gsr => {
+                let seconds = request.requested_replay_ms.div_ceil(1_000);
+                let save_id = if seconds > 0 {
+                    Some(self.send("save-replay", Some(json!({ "seconds": seconds })))?)
+                } else {
+                    None
+                };
+                self.send("start-replay-recording", None)?;
+                save_id
+            }
+            Backend::WrCapture => {
+                let data = json!({ "lead_in_ms": request.requested_replay_ms });
+                Some(self.send("start-recording", Some(data))?)
+            }
         };
-        self.send("start-replay-recording", None)?;
         let begun_at = Instant::now();
         self.active = Some(ActiveCapture {
             id: request.id,
@@ -628,7 +640,7 @@ impl Recorder {
             begun_at,
             save_id,
             replay_deadline: begun_at + self.timeouts.replay_reply,
-            replay: None,
+            pre_roll: None,
         });
         Ok(regular_started_at_ms)
     }
@@ -652,7 +664,7 @@ impl Recorder {
         }
         self.live_child()?;
         let regular_stopped_at_ms = now_unix_ms();
-        let stop_id = self.send("stop-replay-recording", None)?;
+        let stop_id = self.send_stop()?;
         let active = self.active.take().expect("checked above");
         self.ending = Some(PendingEnd {
             active,
@@ -664,6 +676,20 @@ impl Recorder {
             sigint_sent: false,
         });
         Ok(())
+    }
+
+    fn backend(&self) -> Backend {
+        self.config
+            .as_ref()
+            .map_or(Backend::Gsr, |config| config.backend)
+    }
+
+    fn send_stop(&mut self) -> Result<i64, RecorderError> {
+        let name = match self.backend() {
+            Backend::Gsr => "stop-replay-recording",
+            Backend::WrCapture => "stop-recording",
+        };
+        self.send(name, None)
     }
 
     /// Send one request. A failed write means GSR is gone or wedged, which is
@@ -763,9 +789,18 @@ impl Recorder {
         let Some(ending) = self.ending.take() else {
             return;
         };
+        let pre_roll = ending.active.pre_roll;
+        let (replay, finished_lead_in_ms) = match self.backend() {
+            Backend::Gsr => (pre_roll.map(PathBuf::from), None),
+            Backend::WrCapture => {
+                let lead_in_ms = pre_roll.and_then(|text| text.parse().ok());
+                (None, Some(lead_in_ms.unwrap_or(0)))
+            }
+        };
         let artifacts = ending.regular.map(|regular| CaptureArtifacts {
-            replay: ending.active.replay,
+            replay,
             regular,
+            finished_lead_in_ms,
             regular_started_at_ms: ending.active.regular_started_at_ms,
             regular_stopped_at_ms: ending.regular_stopped_at_ms,
         });
@@ -785,7 +820,7 @@ impl Recorder {
             self.apply_reply(reply);
         }
         if let Err(error) = drained {
-            tracing::warn!(%error, "GSR IPC connection lost");
+            tracing::warn!(%error, "recorder IPC connection lost");
             self.lose_ipc();
         }
     }
@@ -796,8 +831,9 @@ impl Recorder {
             id = reply.id,
             result = %reply.result,
             data = reply.data.as_deref().unwrap_or(""),
-            "GSR reply"
+            "recorder reply"
         );
+        let holds_starts = self.backend() == Backend::WrCapture;
         // The save can answer before or after the end was requested.
         let capture = match (self.active.as_mut(), self.ending.as_mut()) {
             (Some(active), _) => Some(active),
@@ -808,7 +844,12 @@ impl Recorder {
             && capture.save_id == Some(reply.id)
         {
             capture.save_id = None;
-            capture.replay = reply.data.filter(|_| ok).map(PathBuf::from);
+            capture.pre_roll = reply.data.filter(|_| ok);
+            // `wr-capture` holds a start until its video is set up, which can
+            // take as long as the screen-share dialog is open.
+            if holds_starts && capture.begun_at.elapsed() > START_GRACE {
+                capture.regular_started_at_ms = now_unix_ms();
+            }
             return;
         }
         let Some(ending) = self
@@ -822,7 +863,7 @@ impl Recorder {
             ending.regular = Some(PathBuf::from(path));
         } else if ending.active.begun_at.elapsed() < START_GRACE {
             ending.regular_stopped_at_ms = now_unix_ms();
-            if let Ok(id) = self.send("stop-replay-recording", None)
+            if let Ok(id) = self.send_stop()
                 && let Some(ending) = self.ending.as_mut()
             {
                 ending.stop_id = id;
@@ -872,65 +913,6 @@ impl Recorder {
         }
     }
 
-    /// `gpu-screen-recorder --list-audio-devices` (`wr-capture` on Windows)
-    /// with the recorded 2 s timeout; defaults are always present.
-    pub fn audio_devices(&mut self) -> Result<AudioDevices, RecorderError> {
-        let binary = self
-            .config
-            .as_ref()
-            .map(|config| config.gsr_binary.clone())
-            .unwrap_or_else(|| PathBuf::from(RECORDER_BINARY));
-        let mut child = process::command(binary)
-            .env_remove("MALLOC_ARENA_MAX")
-            .arg("--list-audio-devices")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| RecorderError::SpawnFailed {
-                message: format!("audio discovery failed: {error}"),
-                log_tail: String::new(),
-            })?;
-        let timed_out = !process::wait_with_timeout(&mut child, Duration::from_secs(2))?;
-        let status = if timed_out {
-            // The process may have exited between the timeout check and the
-            // escalation; avoid reporting a spurious kill failure in that
-            // race and still collect its final status.
-            match child.try_wait()? {
-                Some(status) => status,
-                None => {
-                    child.kill()?;
-                    child.wait()?
-                }
-            }
-        } else {
-            child
-                .try_wait()?
-                .ok_or_else(|| io::Error::other("audio discovery exited without a status"))?
-        };
-        let mut text = String::new();
-        if let Some(stdout) = child.stdout.as_mut() {
-            stdout.read_to_string(&mut text)?;
-        }
-        text.push('\n');
-        if let Some(stderr) = child.stderr.as_mut() {
-            stderr.read_to_string(&mut text)?;
-        }
-        if timed_out {
-            return Err(RecorderError::SpawnFailed {
-                message: "audio discovery timed out after 2 seconds".to_string(),
-                log_tail: text_tail(&text),
-            });
-        }
-        if !status.success() {
-            return Err(RecorderError::SpawnFailed {
-                message: format!("audio discovery exited unsuccessfully: {status}"),
-                log_tail: text_tail(&text),
-            });
-        }
-        Ok(parse_audio_devices(&text))
-    }
-
     /// Advance restarts and surface child/token changes. The coordinator
     /// calls this on its loop; Recorder keeps no timer thread.
     pub fn poll(&mut self, now_ms: i64) -> Vec<RecorderEvent> {
@@ -955,9 +937,18 @@ impl Recorder {
                         ending.active.save_id = None;
                         ending.sigint_sent = true;
                     }
-                    events.push(RecorderEvent::ChildExited {
-                        code: status.code(),
+                    let log_tail = self.config.as_ref().map_or_else(String::new, |config| {
+                        process::read_log_tail(&Self::log_path(config))
                     });
+                    if status.code() == Some(EXIT_SELECTION_DENIED) {
+                        self.desired_running = false;
+                        events.push(RecorderEvent::SelectionDenied { log_tail });
+                    } else {
+                        events.push(RecorderEvent::ChildExited {
+                            code: status.code(),
+                            log_tail,
+                        });
+                    }
                     if self
                         .spawned_at
                         .is_some_and(|spawned_at| spawned_at.elapsed() >= STABLE_CHILD)
@@ -1078,8 +1069,65 @@ impl Recorder {
     }
 }
 
-/// `wr-capture` finds the WoW window itself, among the enabled flavors' exes.
-#[cfg(windows)]
+/// `<binary> --list-audio-devices` with a 2 s timeout; the defaults are always
+/// present.
+pub fn audio_devices(backend: Backend, binary: &Path) -> Result<AudioDevices, RecorderError> {
+    let mut child = process::command(binary)
+        .env_remove("MALLOC_ARENA_MAX")
+        .arg("--list-audio-devices")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| RecorderError::SpawnFailed {
+            message: format!("audio discovery failed: {error}"),
+            log_tail: String::new(),
+        })?;
+    let timed_out = !process::wait_with_timeout(&mut child, Duration::from_secs(2))?;
+    let status = if timed_out {
+        // The process may have exited between the timeout check and the
+        // escalation; avoid reporting a spurious kill failure in that
+        // race and still collect its final status.
+        match child.try_wait()? {
+            Some(status) => status,
+            None => {
+                child.kill()?;
+                child.wait()?
+            }
+        }
+    } else {
+        child
+            .try_wait()?
+            .ok_or_else(|| io::Error::other("audio discovery exited without a status"))?
+    };
+    let mut text = String::new();
+    if let Some(stdout) = child.stdout.as_mut() {
+        stdout.read_to_string(&mut text)?;
+    }
+    text.push('\n');
+    if let Some(stderr) = child.stderr.as_mut() {
+        stderr.read_to_string(&mut text)?;
+    }
+    if timed_out {
+        return Err(RecorderError::SpawnFailed {
+            message: "audio discovery timed out after 2 seconds".to_string(),
+            log_tail: text_tail(&text),
+        });
+    }
+    if !status.success() {
+        return Err(RecorderError::SpawnFailed {
+            message: format!("audio discovery exited unsuccessfully: {status}"),
+            log_tail: text_tail(&text),
+        });
+    }
+    Ok(match backend {
+        Backend::Gsr => parse_gsr_devices(&text),
+        Backend::WrCapture => parse_wr_capture_devices(&text),
+    })
+}
+
+/// On Windows `wr-capture` finds the WoW window itself, among the enabled
+/// flavors' exes; elsewhere the portal asks the user.
 fn build_wr_capture_args(config: &CaptureConfig) -> Vec<OsString> {
     let settings = &config.settings;
     let codec = match settings.codec {
@@ -1088,8 +1136,6 @@ fn build_wr_capture_args(config: &CaptureConfig) -> Vec<OsString> {
         Codec::Av1 => "av1",
     };
     let mut args: Vec<OsString> = vec![
-        "-w".into(),
-        config.game_exes.join("|").into(),
         "-r".into(),
         settings.replay_buffer_seconds().to_string().into(),
         "-f".into(),
@@ -1101,10 +1147,13 @@ fn build_wr_capture_args(config: &CaptureConfig) -> Vec<OsString> {
         "-cursor".into(),
         if settings.capture_cursor { "yes" } else { "no" }.into(),
         "-o".into(),
-        Recorder::replay_dir(config).into_os_string(),
-        "-ro".into(),
         Recorder::regular_dir(config).into_os_string(),
     ];
+    if cfg!(windows) {
+        args.extend(["-w".into(), config.game_exes.join("|").into()]);
+    } else {
+        args.extend(["-token".into(), Recorder::token_path(config).into()]);
+    }
     let audio = audio_sources(settings);
     if !audio.is_empty() {
         args.push("-a".into());
@@ -1128,7 +1177,6 @@ fn audio_sources(settings: &CaptureSettings) -> Vec<&str> {
 }
 
 /// Paths and devices stay single `OsString` arguments; no shell is involved.
-#[cfg(unix)]
 fn build_gsr_args(config: &CaptureConfig) -> Vec<OsString> {
     let settings = &config.settings;
     let codec = match settings.codec {
@@ -1193,12 +1241,11 @@ fn text_tail(text: &str) -> String {
     String::from_utf8_lossy(&text.as_bytes()[start..]).into_owned()
 }
 
-/// `--list-audio-devices` prints one `name|description` line per source. The
+/// GSR's `--list-audio-devices` prints one `name|description` line per source. The
 /// defaults always come first; every other source is passed to `-a` as
 /// `device:<name>` and sorted by its PulseAudio/PipeWire name: `*.monitor`
 /// sources are outputs, everything else (virtual mics included) is an input.
-#[cfg(unix)]
-fn parse_audio_devices(text: &str) -> AudioDevices {
+fn parse_gsr_devices(text: &str) -> AudioDevices {
     let device = |id: &str, detail: &str| AudioDevice {
         id: id.to_string(),
         label: if detail.is_empty() { id } else { detail }.to_string(),
@@ -1230,19 +1277,18 @@ fn parse_audio_devices(text: &str) -> AudioDevices {
 
 /// `wr-capture --list-audio-devices` prints `output|<id>|<name>` and
 /// `input|<id>|<name>`; each is passed to `-a` as `device:<id>`.
-#[cfg(windows)]
-fn parse_audio_devices(text: &str) -> AudioDevices {
+fn parse_wr_capture_devices(text: &str) -> AudioDevices {
     let device = |id: &str, label: &str| AudioDevice {
         id: id.to_string(),
         label: label.to_string(),
     };
     let mut devices = AudioDevices {
-        outputs: vec![
-            device("default_output", "Desktop audio"),
-            device("app", "Game audio only"),
-        ],
+        outputs: vec![device("default_output", "Desktop audio")],
         inputs: vec![device("default_input", "Default microphone")],
     };
+    if cfg!(windows) {
+        devices.outputs.push(device("app", "Game audio only"));
+    }
     for line in text.lines() {
         let mut fields = line.trim().splitn(3, '|');
         let (Some(kind), Some(id), Some(label)) = (fields.next(), fields.next(), fields.next())
@@ -1282,8 +1328,10 @@ fn log_contains_since(path: &Path, offset: u64, needle: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn fake_gsr() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/native/bin/fake-gsr.py")
+    fn fake(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/native/bin")
+            .join(name)
     }
 
     fn test_timeouts() -> Timeouts {
@@ -1300,7 +1348,8 @@ mod tests {
         let root = crate::storage::test_root(&format!("recorder-{name}"));
         let data_dir = root.join("data dir with späce");
         CaptureConfig {
-            gsr_binary: fake_gsr(),
+            backend: Backend::Gsr,
+            binary: fake("fake-gsr.py"),
             ipc_socket: data_dir.join("gsr.sock"),
             data_dir,
             capture_root: root.join("capture"),
@@ -1405,6 +1454,49 @@ mod tests {
             .count();
         assert!(stops > 1, "the refused stop was not retried: {requests:?}");
         recorder.shutdown().unwrap();
+    }
+
+    #[test]
+    fn the_built_in_recorder_returns_one_finished_file() {
+        let mut recorder = Recorder::with_timeouts(test_timeouts());
+        let mut config = test_config("built-in");
+        config.backend = Backend::WrCapture;
+        config.binary = fake("fake-wr-capture.py");
+        recorder.arm(&config).unwrap();
+        let id = RecordingId::new();
+        recorder
+            .begin(StartRequest {
+                id: id.clone(),
+                requested_replay_ms: 5_000,
+            })
+            .unwrap();
+        recorder.request_end(&id).unwrap();
+        let artifacts = end_artifacts(&mut recorder).expect("recording");
+        assert_eq!(artifacts.replay, None);
+        assert_eq!(artifacts.finished_lead_in_ms, Some(5_900));
+        assert_eq!(
+            artifacts.regular,
+            Recorder::regular_dir(&config).join("Video_1.mp4")
+        );
+        // Closing stdin is enough to end it: the fake ignores SIGINT.
+        let started = Instant::now();
+        recorder.shutdown().unwrap();
+        assert!(started.elapsed() < test_timeouts().exit_grace);
+    }
+
+    #[test]
+    fn a_dialog_the_user_refuses_later_does_not_come_back() {
+        let mut recorder = Recorder::with_timeouts(test_timeouts());
+        let config = test_config("late-denial");
+        recorder.arm(&config).unwrap();
+        fs::write(config.data_dir.join("fake-deny"), "").unwrap();
+        recorder.child.as_mut().unwrap().wait().unwrap();
+        let events = recorder.poll(0);
+        assert!(matches!(
+            events[..],
+            [RecorderEvent::SelectionDenied { .. }]
+        ));
+        assert!(recorder.poll(60_000).is_empty());
     }
 
     #[test]
@@ -1659,9 +1751,7 @@ mod tests {
 
     #[test]
     fn audio_discovery_maps_gsr_sources_to_device_ids() {
-        let mut recorder = Recorder::with_timeouts(test_timeouts());
-        recorder.arm(&test_config("audio")).unwrap();
-        let devices = recorder.audio_devices().unwrap();
+        let devices = audio_devices(Backend::Gsr, &fake("fake-gsr.py")).unwrap();
         let ids = |list: &[AudioDevice]| list.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
         assert_eq!(
             ids(&devices.outputs),
@@ -1676,11 +1766,10 @@ mod tests {
         );
         assert_eq!(devices.inputs[1].label, "Fake USB Microphone");
         assert_eq!(devices.outputs[0].label, "Default output device");
-        recorder.shutdown().unwrap();
 
         // Duplicates collapse, lines without `|` are ignored, an empty
         // description falls back to the id, and a virtual mic is an input.
-        let parsed = parse_audio_devices(
+        let parsed = parse_gsr_devices(
             "bluez_output.x.monitor|Headset\nbluez_output.x.monitor|Headset\nnoise\nbluez_output.y.monitor|\neasyeffects_source|Easy Effects Source\n",
         );
         assert_eq!(

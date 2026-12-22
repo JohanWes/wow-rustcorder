@@ -7,8 +7,7 @@
 //! of a kind (3D, or any video engine) and over all GPUs.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -27,52 +26,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use super::Shared;
+use crate::session::Shared;
 
 const INTERVAL: Duration = Duration::from_secs(60);
 
-/// Encode-loop counters since the last `stats` line.
-#[derive(Default)]
-pub struct FrameStats {
-    /// Ticks that had a new frame from the game.
-    fresh: AtomicU32,
-    /// Ticks that repeated the previous frame (or black): the game drew
-    /// slower than the recording rate, or capture stalled.
-    repeated: AtomicU32,
-    /// Ticks skipped because the loop fell behind.
-    dropped: AtomicU32,
-    work_us: AtomicU64,
-    worst_us: AtomicU64,
-}
-
-impl FrameStats {
-    pub fn encoded(&self, fresh: bool, work: Duration) {
-        let counter = if fresh { &self.fresh } else { &self.repeated };
-        counter.fetch_add(1, Ordering::Relaxed);
-        let us = work.as_micros() as u64;
-        self.work_us.fetch_add(us, Ordering::Relaxed);
-        self.worst_us.fetch_max(us, Ordering::Relaxed);
-    }
-
-    pub fn dropped(&self, ticks: i64) {
-        self.dropped.fetch_add(ticks as u32, Ordering::Relaxed);
-    }
-
-    fn line(&self) -> String {
-        let fresh = self.fresh.swap(0, Ordering::Relaxed);
-        let repeated = self.repeated.swap(0, Ordering::Relaxed);
-        let dropped = self.dropped.swap(0, Ordering::Relaxed);
-        let work_us = self.work_us.swap(0, Ordering::Relaxed);
-        let worst_us = self.worst_us.swap(0, Ordering::Relaxed);
-        let average = work_us as f64 / f64::from((fresh + repeated).max(1)) / 1000.0;
-        format!(
-            "fresh={fresh} repeated={repeated} dropped={dropped} work_ms_avg={average:.2} work_ms_max={:.2}",
-            worst_us as f64 / 1000.0
-        )
-    }
-}
-
-pub fn run(shared: Arc<Shared>) {
+pub fn run(shared: &Shared) {
     let own = std::process::id();
     let parent = parent_pid(own);
     let mut gpu = Gpu::open();

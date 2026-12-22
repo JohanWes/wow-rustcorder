@@ -1914,6 +1914,7 @@ mod tests {
         CaptureArtifacts {
             replay,
             regular,
+            finished_lead_in_ms: None,
             // The regular recording starts five seconds after the activity.
             regular_started_at_ms: 1_772_323_205_000,
             regular_stopped_at_ms: 1_772_323_275_000,

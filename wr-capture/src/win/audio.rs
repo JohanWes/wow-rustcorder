@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! WASAPI capture, mixing and AAC encoding.
-//!
-//! Each source's samples are placed on the shared clock by their QPC
-//! timestamps. Every 10 ms the mixer takes everything up to 50 ms ago from
-//! all sources, filling gaps with silence, so a source that is silent, absent
-//! (no game running, no microphone) or briefly late never stalls the others,
-//! and audio timestamps follow the same clock as video.
+//! WASAPI capture. Samples are placed on the shared clock by their QPC timestamps.
 
-use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -28,19 +21,12 @@ use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{HRESULT, HSTRING, IUnknown, Interface, Ref, implement};
 
-use super::encoder::{AUDIO_RATE, Encoder};
-use super::{Message, Shared, clock_origin, fail, now_100ns};
+use super::encoder::Encoder;
+use super::{clock_origin, fail, now_100ns};
+use crate::mixer::{self, RATE, Track};
+use crate::session::{Message, Shared};
 use crate::{AudioSource, Options};
 
-const RATE: i64 = AUDIO_RATE as i64;
-/// How far the mixer trails real time, so late packets still land.
-const LATENCY: i64 = RATE / 20;
-/// Timestamp jitter treated as contiguous rather than a gap.
-const JITTER: i64 = RATE / 100;
-/// How far a source may run ahead of the shared clock before it is pulled
-/// back: device clocks drift from QPC by tens of ppm, which adds up over a
-/// raid night.
-const AHEAD: i64 = RATE / 20;
 const RETRY: Duration = Duration::from_secs(2);
 
 pub fn run(options: &Options, shared: &Shared, sender: Sender<Message>) -> Result<(), String> {
@@ -54,45 +40,23 @@ pub fn run(options: &Options, shared: &Shared, sender: Sender<Message>) -> Resul
             sources.insert(0, AudioSource::DefaultOutput);
         }
     }
-    let mut tracks: Vec<Track> = sources.into_iter().map(Track::new).collect();
-    let mut mixed_until = now_samples() - LATENCY;
-    let mut mix = Vec::new();
+    let mut inputs: Vec<Input> = sources.into_iter().map(Input::new).collect();
     let mut pcm = Vec::new();
-    let mut packets = Vec::new();
-    loop {
-        std::thread::sleep(Duration::from_millis(10));
-        let pid = shared.target_pid.load(Ordering::Relaxed);
-        for track in &mut tracks {
-            track.service(pid, origin);
-        }
-        let target = now_samples() - LATENCY;
-        if target - mixed_until > RATE {
-            // Stalled for over a second: skip ahead rather than catch up.
-            mixed_until = target - RATE / 10;
-        }
-        let frames = target - mixed_until;
-        if frames <= 0 {
-            continue;
-        }
-        mix.clear();
-        mix.resize(frames as usize * 2, 0f32);
-        for track in &mut tracks {
-            track.mix_into(mixed_until, &mut mix);
-        }
-        pcm.clear();
-        pcm.extend(
-            mix.iter()
-                .map(|value| (value.clamp(-1.0, 1.0) * 32767.0) as i16),
-        );
-        let pts = mixed_until * 10_000_000 / RATE;
-        encoder.encode_audio(&pcm, pts, frames * 10_000_000 / RATE, &mut packets)?;
-        for packet in packets.drain(..) {
-            if sender.send(Message::Packet(packet)).is_err() {
-                return Ok(());
+    mixer::run(
+        inputs.len(),
+        sender,
+        |tracks| {
+            let pid = shared.target_pid.load(Ordering::Relaxed);
+            for (input, track) in inputs.iter_mut().zip(tracks) {
+                input.service(pid, origin, track);
             }
-        }
-        mixed_until = target;
-    }
+        },
+        |mix, pts, duration, packets| {
+            pcm.clear();
+            pcm.extend(mix.iter().map(|value| (value * 32767.0) as i16));
+            encoder.encode_audio(&pcm, pts, duration, packets)
+        },
+    )
 }
 
 /// Process loopback capture arrived in Windows build 20348 (Windows 11).
@@ -123,23 +87,16 @@ fn windows_build() -> u32 {
         .unwrap_or(0)
 }
 
-fn now_samples() -> i64 {
-    now_100ns() * RATE / 10_000_000
-}
-
-struct Track {
+struct Input {
     source: AudioSource,
     client: Option<Client>,
     /// The process followed by app audio.
     pid: u32,
     retry_at: Instant,
     last_error: String,
-    /// Sample index of `samples[0]` on the shared clock.
-    start: i64,
-    samples: VecDeque<[f32; 2]>,
 }
 
-impl Track {
+impl Input {
     fn new(source: AudioSource) -> Self {
         Self {
             source,
@@ -147,12 +104,10 @@ impl Track {
             pid: 0,
             retry_at: Instant::now(),
             last_error: String::new(),
-            start: 0,
-            samples: VecDeque::new(),
         }
     }
 
-    fn service(&mut self, pid: u32, origin: i64) {
+    fn service(&mut self, pid: u32, origin: i64, track: &mut Track) {
         if self.source == AudioSource::App && pid != self.pid {
             self.pid = pid;
             self.client = None;
@@ -191,7 +146,7 @@ impl Track {
                 return;
             }
         }
-        match client.read(|frames, at| self.push(frames, at)) {
+        match client.read(|frames, at| track.push(frames, at)) {
             Ok(()) => self.client = Some(client),
             // A changed default device or an exited process ends up here.
             Err(message) => self.report(message),
@@ -202,42 +157,6 @@ impl Track {
         if message != self.last_error {
             eprintln!("audio {:?}: {message}", self.source);
             self.last_error = message;
-        }
-    }
-
-    /// Append interleaved stereo frames captured at sample index `at`.
-    fn push(&mut self, frames: &[f32], at: i64) {
-        let end = self.start + self.samples.len() as i64;
-        if self.samples.is_empty() {
-            self.start = at;
-        } else if at > end + JITTER {
-            let gap = (at - end).min(RATE) as usize;
-            self.samples.extend(std::iter::repeat_n([0.0; 2], gap));
-        } else if at < end - AHEAD {
-            let back = ((end - at) as usize).min(self.samples.len());
-            self.samples.truncate(self.samples.len() - back);
-        }
-        self.samples
-            .extend(frames.chunks_exact(2).map(|pair| [pair[0], pair[1]]));
-        // A clock running ahead must not grow the buffer without bound.
-        let excess = self.samples.len().saturating_sub(RATE as usize * 2);
-        self.samples.drain(..excess);
-        self.start += excess as i64;
-    }
-
-    /// Add this source's samples for `[from, from + mix.len() / 2)` to `mix`.
-    fn mix_into(&mut self, from: i64, mix: &mut [f32]) {
-        let stale = (from - self.start).clamp(0, self.samples.len() as i64) as usize;
-        self.samples.drain(..stale);
-        self.start += stale as i64;
-        let offset = (self.start - from).max(0) as usize;
-        for index in offset..mix.len() / 2 {
-            let Some([left, right]) = self.samples.pop_front() else {
-                break;
-            };
-            mix[index * 2] += left;
-            mix[index * 2 + 1] += right;
-            self.start += 1;
         }
     }
 }
@@ -360,8 +279,8 @@ impl Client {
         let format = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
             nChannels: 2,
-            nSamplesPerSec: AUDIO_RATE,
-            nAvgBytesPerSec: AUDIO_RATE * 8,
+            nSamplesPerSec: RATE as u32,
+            nAvgBytesPerSec: RATE as u32 * 8,
             nBlockAlign: 8,
             wBitsPerSample: 32,
             cbSize: 0,

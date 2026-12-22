@@ -1,0 +1,19 @@
+name: wr-capture
+buildsystem: simple
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/wr-capture/cargo
+build-commands:
+  - cargo --offline test --manifest-path wr-capture/Cargo.toml
+  - cargo --offline build --manifest-path wr-capture/Cargo.toml --release
+  - install -Dm755 wr-capture/target/release/wr-capture /app/bin/wr-capture
+sources:
+  - type: dir
+    path: ../../wr-capture
+    dest: wr-capture
+    skip:
+      - target
+  # Regenerate after changing wr-capture/Cargo.lock:
+  # flatpak-cargo-generator wr-capture/Cargo.lock -o flatpak/modules/wr-capture-sources.json
+  - wr-capture-sources.json

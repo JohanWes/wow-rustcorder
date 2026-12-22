@@ -168,7 +168,7 @@ fn setup(root: &Path) -> Setup {
         config_path: root.join(CONFIG_FILENAME),
         data_dir: root.join("recorder"),
         ipc_socket: root.join("recorder/gsr.sock"),
-        gsr_binary: fixture_bin("fake-gsr.py"),
+        recorder_binary: Some(fixture_bin("fake-gsr.py")),
         media: MediaConfig {
             ffmpeg: fixture_bin("fake-ffmpeg.sh"),
             utc_offset_minutes: 0,

@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Windows Graphics Capture of the target and the constant-frame-rate encode
-//! loop. Every tick encodes the newest captured frame (or black while the
-//! target is missing), so the stream never stalls and timestamps stay exact.
+//! Windows Graphics Capture of the target.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use windows::Graphics::Capture::{
@@ -45,88 +43,90 @@ use windows::core::{BOOL, Interface, PWSTR};
 
 use super::convert::{Converter, Frame};
 use super::encoder::Encoder;
-use super::{Message, Shared, fail, now_100ns};
+use super::fail;
+use crate::packet::Packet;
+use crate::session::{Failure, Shared, Video};
 use crate::{Options, Target};
 
 /// How often a missing target window is looked for.
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 
-pub fn run(
-    options: &Options,
-    shared: &Shared,
-    sender: Sender<Message>,
-    ready: Sender<Result<(u32, u32), String>>,
-) -> Result<(), String> {
-    let setup = || -> Result<_, String> {
-        let (device, context) = create_device()?;
-        let (width, height) = options.size.unwrap_or_else(primary_monitor_size);
-        let converter = Converter::new(&device, &context, width, height, options.fps)?;
-        let encoder = Encoder::video(
-            &device,
-            options.codec,
-            width,
-            height,
-            options.fps,
-            options.bitrate_kbps,
-        )?;
-        let capture = Capture::new(&device, options)?;
-        eprintln!(
-            "encoding {width}x{height} at {} fps with {}",
-            options.fps, encoder.name
-        );
-        Ok((context, converter, encoder, capture, (width, height)))
-    };
-    let (context, mut converter, mut encoder, mut capture) = match setup() {
-        Ok((context, converter, encoder, capture, size)) => {
-            let _ = ready.send(Ok(size));
-            (context, converter, encoder, capture)
-        }
-        Err(message) => {
-            let _ = ready.send(Err(message));
-            return Ok(());
-        }
-    };
+/// The target's capture and its encoder. Ticks without a new frame encode the
+/// last one again, or black while the target is missing.
+pub struct WindowsVideo {
+    context: ID3D11DeviceContext,
+    converter: Converter,
+    encoder: Encoder,
+    capture: Capture,
+    size: (u32, u32),
+    /// The capture has a frame that was not converted yet.
+    fresh: bool,
+    /// The last converted frame and whether it showed the target.
+    last: Option<(bool, ID3D11Texture2D)>,
+    shared: Arc<Shared>,
+}
 
-    let fps = i64::from(options.fps);
-    let start = now_100ns();
-    let mut index: i64 = 0;
-    let mut packets = Vec::new();
-    let mut last: Option<(bool, ID3D11Texture2D)> = None;
-    loop {
-        let mut due = start + index * 10_000_000 / fps;
-        let now = now_100ns();
-        if due > now {
-            std::thread::sleep(Duration::from_nanos((due - now) as u64 * 100));
-        } else if now - due > 20_000_000 / fps {
-            // Fell more than two frames behind: drop the missed ticks.
-            let caught_up = (now - start) * fps / 10_000_000;
-            shared.frames.dropped(caught_up - index);
-            index = caught_up;
-            due = start + index * 10_000_000 / fps;
-        }
-        let work = Instant::now();
-        let fresh = capture.poll(&context, shared);
+pub fn open(options: &Options, shared: &Arc<Shared>) -> Result<WindowsVideo, Failure> {
+    let (device, context) = create_device()?;
+    let (width, height) = options.size.unwrap_or_else(primary_monitor_size);
+    let converter = Converter::new(&device, &context, width, height, options.fps)?;
+    let encoder = Encoder::video(
+        &device,
+        options.codec,
+        width,
+        height,
+        options.fps,
+        options.bitrate_kbps,
+    )?;
+    let capture = Capture::new(&device, options)?;
+    eprintln!(
+        "encoding {width}x{height} at {} fps with {}",
+        options.fps, encoder.name
+    );
+    Ok(WindowsVideo {
+        context,
+        converter,
+        encoder,
+        capture,
+        size: (width, height),
+        fresh: false,
+        last: None,
+        shared: shared.clone(),
+    })
+}
+
+impl Video for WindowsVideo {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn poll(&mut self) -> Result<bool, String> {
+        self.fresh |= self.capture.poll(&self.context, &self.shared);
+        Ok(self.fresh)
+    }
+
+    fn encode(
+        &mut self,
+        pts: i64,
+        duration: i64,
+        keyframe: bool,
+        packets: &mut Vec<Packet>,
+    ) -> Result<(), String> {
+        let fresh = std::mem::take(&mut self.fresh);
         // Without a new frame the last converted one is still right, unless
         // the target came or went (game frame vs black).
-        let target = capture.latest.is_some();
-        let frame = match &last {
+        let target = self.capture.latest.is_some();
+        let frame = match &self.last {
             Some((had_target, texture)) if !fresh && *had_target == target => {
                 Frame::Texture(texture.clone())
             }
-            _ => converter.convert(capture.latest.as_ref())?,
+            _ => self.converter.convert(self.capture.latest.as_ref())?,
         };
         if let Frame::Texture(texture) = &frame {
-            last = Some((target, texture.clone()));
+            self.last = Some((target, texture.clone()));
         }
-        let keyframe = shared.keyframe.swap(false, Ordering::Relaxed);
-        encoder.encode_video(&frame, due, 10_000_000 / fps, keyframe, &mut packets)?;
-        shared.frames.encoded(fresh, work.elapsed());
-        for packet in packets.drain(..) {
-            if sender.send(Message::Packet(packet)).is_err() {
-                return Ok(());
-            }
-        }
-        index += 1;
+        self.encoder
+            .encode_video(&frame, pts, duration, keyframe, packets)
     }
 }
 

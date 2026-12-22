@@ -6,10 +6,18 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
-description = "Windows replay-buffer recorder driven by Warcraft Rustcorder"
+description = "Replay-buffer recorder driven by Warcraft Rustcorder"
 
 [dependencies]
 serde_json = "1.0.150"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # `implement` expands to paths in windows-core.

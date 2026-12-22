@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `wr-capture`: the Windows stand-in for gpu-screen-recorder's replay mode.
+//! `wr-capture`: the recorder process driven by Warcraft Rustcorder.
 //!
-//! It captures a window (by executable names) or the primary monitor with
-//! Windows Graphics Capture, encodes with the GPU's Media Foundation encoder,
-//! mixes WASAPI audio into AAC, and keeps the last seconds in RAM. Requests
-//! arrive as GSR `-ipc` JSON lines on stdin and replies leave on stdout; logs
-//! go to stderr. Closing stdin finishes any open file and exits.
+//! It captures the game (Windows) or the screen picked in the desktop's
+//! screen-share dialog (Linux), encodes on the GPU, mixes audio into AAC, and
+//! keeps the last seconds in RAM. Requests arrive as JSON lines on stdin and
+//! replies leave on stdout; logs go to stderr. Closing stdin finishes any open
+//! file and exits. `win/` and `linux/` hold what differs per system, the rest
+//! is shared.
 
-// Only the Windows build uses the capture core; Linux runs its unit tests.
-#![cfg_attr(not(windows), allow(dead_code))]
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "win/mod.rs"]
+mod platform;
 
-mod mkv;
+mod mixer;
+mod mp4;
 mod packet;
 mod router;
-mod ts;
-#[cfg(windows)]
-mod win;
+mod session;
 
 use std::path::PathBuf;
 
@@ -48,17 +52,19 @@ pub struct Options {
     pub bitrate_kbps: u32,
     pub codec: VideoCodec,
     pub replay_seconds: u32,
-    pub replay_dir: PathBuf,
-    pub regular_dir: PathBuf,
+    /// Where recordings are written.
+    pub dir: PathBuf,
     pub audio: Vec<AudioSource>,
     pub cursor: bool,
-    /// Output size; defaults to the primary monitor.
+    /// Output size; defaults to the primary monitor or the shared screen.
     pub size: Option<(u32, u32)>,
+    /// Remembers what the user picked in the screen-share dialog.
+    pub token_file: Option<PathBuf>,
 }
 
-const USAGE: &str = "usage: wr-capture -o <replay dir> -ro <regular dir> [-w Wow.exe|WowClassic.exe...|monitor] \
+const USAGE: &str = "usage: wr-capture -o <output dir> [-w Wow.exe|WowClassic.exe...|monitor] \
 [-f fps] [-q kbps] [-k h264|hevc|av1] [-r seconds] [-a app|default_output|default_input|device:<id> ...] \
-[-cursor yes|no] [-s WxH] | --version | --list-audio-devices";
+[-cursor yes|no] [-s WxH] [-token <file>] | --version | --list-audio-devices";
 
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
@@ -67,11 +73,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
         bitrate_kbps: 20_000,
         codec: VideoCodec::H264,
         replay_seconds: 60,
-        replay_dir: PathBuf::new(),
-        regular_dir: PathBuf::new(),
+        dir: PathBuf::new(),
         audio: Vec::new(),
         cursor: true,
         size: None,
+        token_file: None,
     };
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -95,8 +101,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
             }
             "-r" => options.replay_seconds = number()?.clamp(1, 1_200),
-            "-o" => options.replay_dir = value.into(),
-            "-ro" => options.regular_dir = value.into(),
+            "-o" => options.dir = value.into(),
+            "-token" => options.token_file = Some(value.into()),
             "-a" => {
                 for source in value.split('|') {
                     options.audio.push(match source {
@@ -120,8 +126,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             _ => return Err(format!("unknown option {flag}")),
         }
     }
-    if options.replay_dir.as_os_str().is_empty() || options.regular_dir.as_os_str().is_empty() {
-        return Err("-o and -ro are required".into());
+    if options.dir.as_os_str().is_empty() {
+        return Err("-o is required".into());
     }
     Ok(options)
 }
@@ -136,8 +142,7 @@ fn main() {
         // `output|<id>|<name>` and `input|<id>|<name>` per active endpoint;
         // the defaults and app audio are implied.
         Some("--list-audio-devices") => {
-            #[cfg(windows)]
-            win::list_audio_devices();
+            platform::list_audio_devices();
             return;
         }
         _ => {}
@@ -149,14 +154,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    #[cfg(windows)]
-    std::process::exit(win::run(options));
-    #[cfg(not(windows))]
-    {
-        let _ = options;
-        eprintln!("wr-capture only runs on Windows");
-        std::process::exit(1);
-    }
+    std::process::exit(session::run(options));
 }
 
 #[cfg(test)]
@@ -169,7 +167,7 @@ mod tests {
 
     #[test]
     fn parses_gsr_style_flags() {
-        let options = parse(&args("-w monitor -f 30 -q 8000 -k hevc -r 90 -o R -ro V -a app|default_input|device:{0.0.1.00000000}.{abc} -cursor no -s 1921x1080")).unwrap();
+        let options = parse(&args("-w monitor -f 30 -q 8000 -k hevc -r 90 -o R -a app|default_input|device:{0.0.1.00000000}.{abc} -cursor no -s 1921x1080")).unwrap();
         assert_eq!(options.target, Target::PrimaryMonitor);
         assert_eq!(
             (options.fps, options.bitrate_kbps, options.replay_seconds),
@@ -187,12 +185,12 @@ mod tests {
         assert!(!options.cursor);
         assert_eq!(options.size, Some((1920, 1080)));
         assert_eq!(
-            parse(&args("-w Wow.exe|WowClassic.exe -o R -ro V"))
+            parse(&args("-w Wow.exe|WowClassic.exe -o R"))
                 .unwrap()
                 .target,
             Target::Exe(vec!["Wow.exe".into(), "WowClassic.exe".into()])
         );
-        assert!(parse(&args("-o R")).is_err());
-        assert!(parse(&args("-o R -ro V -k vp9")).is_err());
+        assert!(parse(&args("-f 60")).is_err());
+        assert!(parse(&args("-o R -k vp9")).is_err());
     }
 }

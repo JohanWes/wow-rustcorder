@@ -38,7 +38,7 @@ jobs:
           build-dir: build-flatpak
           repo-dir: repo
           branch: stable
-          cache-key: flatpak-pr-${{ hashFiles('native/Cargo.lock', 'flatpak/cargo-sources.json', env.MANIFEST) }}
+          cache-key: flatpak-pr-${{ hashFiles('native/Cargo.lock', 'wr-capture/Cargo.lock', 'flatpak/cargo-sources.json', env.MANIFEST) }}
           upload-artifact: false
       - name: Add mirrored AppStream screenshot
         run: |
@@ -99,7 +99,7 @@ jobs:
           repo-dir: repo
           branch: stable
           gpg-sign: ${{ secrets.FLATPAK_GPG_KEY_ID }}
-          cache-key: flatpak-release-${{ hashFiles('native/Cargo.lock', 'flatpak/cargo-sources.json', env.MANIFEST) }}
+          cache-key: flatpak-release-${{ hashFiles('native/Cargo.lock', 'wr-capture/Cargo.lock', 'flatpak/cargo-sources.json', env.MANIFEST) }}
           upload-artifact: false
       - name: Add and sign mirrored AppStream screenshot
         env:

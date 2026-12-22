@@ -8,6 +8,7 @@ socket's directory, so parallel tests stay isolated:
   fake-no-replay   save-replay fails
   fake-no-regular  stop-replay-recording fails
   fake-hold        stop-replay-recording is not answered while it exists
+  fake-deny        exit as if the user closed the screen-share dialog
   fake-stall       never log that capture started (a stuck portal)
 """
 import json
@@ -124,6 +125,8 @@ def handle(client, request):
 
 
 while True:
+    if exists("fake-deny"):
+        sys.exit(60)
     readable, _, _ = select.select([server, *clients], [], [], 0.02)
     for sock in readable:
         if sock is server:

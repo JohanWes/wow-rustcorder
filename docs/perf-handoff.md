@@ -170,19 +170,38 @@ Left to try, in rising cost:
 
 ### 2. Finalize writes every recording twice, through the document portal
 
-gpu-screen-recorder writes the recording and the concat rewrites it, both
-through `xdg-document-portal`'s FUSE mount when the folder is a portal grant.
+Solved by the built-in recorder (see below), which writes one finished MP4.
+With gpu-screen-recorder it still holds: it writes the recording and the
+concat rewrites it, both through `xdg-document-portal`'s FUSE mount when the
+folder is a portal grant.
 A 4.2 GB copy takes 0.8-1.1 s on the host path and 2.1-2.2 s through FUSE,
 with 1.7 s of portal CPU.
 
 - Staging in the app's own data directory would move the live writes off
   FUSE but not reduce them.
-- The real win is not rewriting at all: check whether gpu-screen-recorder can
-  start a regular recording seeded with the last N seconds of the replay
-  buffer. Then the concat job and its temp files disappear.
 
 Test with the time from "activity ends" to "recording appears" on a 4 GB
 capture.
+
+## Built-in recorder against gpu-screen-recorder
+
+`wr-capture` on Linux, 2026-12-22, same private KWin session, portal capture
+of a 3440x1440 test pattern at 60 fps, AV1 at 20 Mbps, one audio source:
+
+| | gpu-screen-recorder | wr-capture |
+|---|---|---|
+| CPU (one core), 5 s buffer | 2.9% | 2.7-2.8% |
+| Memory, PSS / RSS, 5 s buffer | 84 / 137 MB | 66 / 110 MB |
+| Memory, PSS / RSS, 15 s buffer | 109 / 162 MB | 93 / 137 MB |
+| VRAM / GTT, 15 s buffer | 105 / 70 MiB | 95 / 55 MiB |
+| Finishing a 30 s recording | 102 ms, written twice | 1 ms, written once |
+
+- The encoder's load reads higher (73% against 37%) because the GPU runs it at
+  half the clock for the same work.
+- FFmpeg's `fast` AAC coder and mixing every 20 ms instead of 10 took the audio
+  thread from 1.4% to 0.9% of a core.
+- KWin scales the shared picture to the size a client prefers, so the capture
+  has to ask for more than the screen has to get it unscaled.
 
 ## Tried and dropped
 

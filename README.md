@@ -106,9 +106,11 @@ status card picks which game's recordings the library shows.
 
 ## Development
 
-All code is one Cargo package under `native/`; the Windows capture helper is in
+The app is one Cargo package under `native/`; the project's own recorder is in
 `wr-capture/`. See [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) for the checks
 to run and [`docs/RELEASING.md`](docs/RELEASING.md) for releases.
 
 Licensed GPL-3.0-or-later. Capture on Linux uses
-[`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/).
+[`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/) unless
+**Built-in recorder (experimental)** is on in Settings, which records with
+`wr-capture` on AMD and Intel graphics.

@@ -34,8 +34,8 @@ use crate::logwatch::LogTailer;
 use crate::media_jobs::{MediaConfig, MediaControl, MediaEvent, MediaJob, MediaWorker};
 use crate::parser::{CombatEvent, ParseTimeContext, ParsedEvent, PlayerObservationKind};
 use crate::recorder::{
-    CaptureArtifacts, CaptureConfig, Recorder, RecorderError, RecorderEvent, RecordingMode,
-    StartRequest, Timeouts,
+    Backend, CaptureArtifacts, CaptureConfig, Recorder, RecorderError, RecorderEvent,
+    RecordingMode, StartRequest, Timeouts,
 };
 use crate::storage::{EntryUpdate, LibraryIndex, Storage, now_unix_ms};
 
@@ -217,7 +217,8 @@ pub struct Setup {
     pub data_dir: PathBuf,
     /// gpu-screen-recorder's IPC socket.
     pub ipc_socket: PathBuf,
-    pub gsr_binary: PathBuf,
+    /// Replaces the recorder's executable in tests.
+    pub recorder_binary: Option<PathBuf>,
     pub media: MediaConfig,
     /// Year used to expand the combat log's month/day timestamps.
     pub year: i32,
@@ -243,7 +244,7 @@ impl Setup {
             ipc_socket: ipc_socket_path(&data_dir),
             data_dir,
             config_path,
-            gsr_binary: PathBuf::from(crate::recorder::RECORDER_BINARY),
+            recorder_binary: None,
             media: MediaConfig {
                 utc_offset_minutes,
                 ..MediaConfig::default()
@@ -635,8 +636,14 @@ impl Coordinator {
     // --- Recorder lifecycle ---
 
     fn capture_config(&self) -> CaptureConfig {
+        let backend = Backend::of(&self.config.capture);
         CaptureConfig {
-            gsr_binary: self.setup.gsr_binary.clone(),
+            backend,
+            binary: self
+                .setup
+                .recorder_binary
+                .clone()
+                .unwrap_or_else(|| backend.binary().into()),
             data_dir: self.setup.data_dir.clone(),
             ipc_socket: self.setup.ipc_socket.clone(),
             capture_root: capture_root(&self.config),
@@ -768,20 +775,17 @@ impl Coordinator {
                     self.armed = false;
                     self.push_capture_problem(CAPTURE_RESTART_FAILED_PROBLEM, Some(message));
                 }
-                RecorderEvent::ChildExited { code } => {
-                    self.armed = false;
+                RecorderEvent::ChildExited { code, log_tail } => {
+                    let binary = Backend::of(&self.config.capture).binary();
                     self.push_capture_problem(
                         CAPTURE_STOPPED_PROBLEM,
-                        Some(format!(
-                            "{} exited with code {code:?}",
-                            crate::recorder::RECORDER_BINARY
-                        )),
+                        Some(format!("{binary} exited with code {code:?}\n{log_tail}")),
                     );
-                    if let Some(active) = self.active.take() {
-                        self.pending_test_end = None;
-                        self.drop_activity(&active.draft.flavor);
-                        self.sweep_capture_dirs();
-                    }
+                    self.capture_lost();
+                }
+                RecorderEvent::SelectionDenied { log_tail } => {
+                    self.push_recorder_problem(&RecorderError::SelectionDenied { log_tail });
+                    self.capture_lost();
                 }
                 RecorderEvent::Restarted => {
                     self.armed = true;
@@ -806,6 +810,16 @@ impl Coordinator {
                     self.dirty = true;
                 }
             }
+        }
+    }
+
+    /// The capture child is gone, and with it a recording it was writing.
+    fn capture_lost(&mut self) {
+        self.armed = false;
+        if let Some(active) = self.active.take() {
+            self.pending_test_end = None;
+            self.drop_activity(&active.draft.flavor);
+            self.sweep_capture_dirs();
         }
     }
 
@@ -2327,7 +2341,7 @@ mod tests {
                     config_path: root.join(CONFIG_FILENAME),
                     data_dir: root.join("recorder"),
                     ipc_socket: root.join("recorder/gsr.sock"),
-                    gsr_binary: PathBuf::from("true"),
+                    recorder_binary: Some(PathBuf::from("true")),
                     media: MediaConfig::default(),
                     year: 2026,
                     recorder_timeouts: Timeouts::default(),
@@ -2348,6 +2362,7 @@ mod tests {
             coordinator.capture_ended(Some(CaptureArtifacts {
                 replay: None,
                 regular: discarded.clone(),
+                finished_lead_in_ms: None,
                 regular_started_at_ms: 0,
                 regular_stopped_at_ms: 0,
             }));
@@ -2360,6 +2375,7 @@ mod tests {
             coordinator.capture_ended(Some(CaptureArtifacts {
                 replay: None,
                 regular: discarded.clone(),
+                finished_lead_in_ms: None,
                 regular_started_at_ms: 0,
                 regular_stopped_at_ms: 0,
             }));
@@ -2434,7 +2450,7 @@ mod tests {
                     config_path: root.join(CONFIG_FILENAME),
                     data_dir: root.join("recorder"),
                     ipc_socket: root.join("recorder/gsr.sock"),
-                    gsr_binary: PathBuf::from("true"),
+                    recorder_binary: Some(PathBuf::from("true")),
                     media: MediaConfig::default(),
                     year: 2026,
                     recorder_timeouts: Timeouts::default(),

@@ -228,6 +228,8 @@ pub struct CaptureSettings {
     pub audio_output: String,
     pub audio_input: Option<String>,
     pub capture_target_token: Option<String>,
+    /// Linux: record with our own `wr-capture` instead of gpu-screen-recorder.
+    pub built_in_recorder: bool,
 }
 
 /// The combat log reveals activities within a fraction of a second, so the
@@ -252,6 +254,7 @@ impl Default for CaptureSettings {
             audio_output: "default_output".to_owned(),
             audio_input: None,
             capture_target_token: None,
+            built_in_recorder: false,
         }
     }
 }

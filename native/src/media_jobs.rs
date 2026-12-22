@@ -206,19 +206,27 @@ impl MediaWorker {
         artifacts: &CaptureArtifacts,
         facts: MediaFacts,
     ) -> Result<Option<LibraryEntry>, String> {
-        let final_temp = self
-            .job_file("final", "mp4")
-            .map_err(|error| format!("final media temp: {error}"))?;
-
-        let combined = match self.combine(artifacts, &final_temp)? {
+        let combined = match artifacts.finished_lead_in_ms {
             Some(actual_replay_ms) => CombinedMedia {
-                temp_media: final_temp.clone(),
+                temp_media: artifacts.regular.clone(),
                 actual_replay_ms,
                 facts,
             },
             None => {
-                let _ = fs::remove_file(&final_temp);
-                return Ok(None);
+                let final_temp = self
+                    .job_file("final", "mp4")
+                    .map_err(|error| format!("final media temp: {error}"))?;
+                match self.combine(artifacts, &final_temp)? {
+                    Some(actual_replay_ms) => CombinedMedia {
+                        temp_media: final_temp,
+                        actual_replay_ms,
+                        facts,
+                    },
+                    None => {
+                        let _ = fs::remove_file(&final_temp);
+                        return Ok(None);
+                    }
+                }
             }
         };
 
@@ -228,14 +236,17 @@ impl MediaWorker {
             == 0
         {
             let _ = fs::remove_file(&combined.temp_media);
-            return Err("FFmpeg produced an empty recording".to_owned());
+            return Err("the recording is empty".to_owned());
         }
 
         let entry = self
             .storage
             .finalize(draft, artifacts, &combined)
             .map_err(|error| {
-                let _ = fs::remove_file(&combined.temp_media);
+                // The recorder's own file is the only copy.
+                if combined.temp_media != artifacts.regular {
+                    let _ = fs::remove_file(&combined.temp_media);
+                }
                 format!("finalize: {error}")
             })?;
         tracing::info!(
@@ -1083,6 +1094,7 @@ mod tests {
             artifacts: CaptureArtifacts {
                 replay,
                 regular,
+                finished_lead_in_ms: None,
                 regular_started_at_ms: 1_772_323_205_000,
                 regular_stopped_at_ms: 1_772_323_275_000,
             },
@@ -1127,6 +1139,27 @@ mod tests {
             .filter(|path| path.extension().and_then(|value| value.to_str()) != Some("txt"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        harness.shutdown_and_join();
+    }
+
+    #[test]
+    fn a_finished_recording_is_moved_into_the_library_without_ffmpeg() {
+        let mut harness = Harness::new("finalize-finished");
+        let mut job = finalize_job(&harness, false);
+        let MediaJob::FinalizeRecording { artifacts, .. } = &mut job else {
+            unreachable!()
+        };
+        artifacts.finished_lead_in_ms = Some(3_000);
+        harness.jobs.send(job).expect("send");
+        let MediaEvent::Completed { entry, .. } = harness.outcome() else {
+            panic!("finalize did not complete");
+        };
+        assert_eq!(entry.duration_ms, 73_000);
+        assert_eq!(entry.timeline[0].start_ms(), 18_000);
+        assert_eq!(
+            fs::read_to_string(&entry.media_path).expect("media"),
+            "regular bytes"
+        );
         harness.shutdown_and_join();
     }
 
