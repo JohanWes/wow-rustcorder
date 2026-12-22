@@ -7,6 +7,28 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## 1.0.27 - 2026-12-22
+
+### Added
+- Linux: "Built-in recorder (experimental)" in Settings records with the
+  app's own recorder instead of gpu-screen-recorder, on AMD and Intel
+  graphics. A recording is written once and ready the moment it ends, and
+  recording added 23 W to the graphics card's power draw instead of 41 W in
+  a test in WoW. It is off by default.
+
+### Changed
+- Windows: recordings are written as one finished MP4 instead of being
+  written and then joined, so they are ready sooner.
+- Linux: the restart in the tray that frees the player's memory now also
+  happens while WoW is running, when nothing is being recorded or saved, and
+  10 seconds after the window is closed instead of 30. The replay buffer
+  starts over, so a pull in the next few seconds has a shorter lead-in. A
+  pull that starts during the restart is still recorded.
+
+### Fixed
+- Linux: the restart in the tray no longer forgets the current zone and
+  character.
+
 ## 1.0.26 - 2026-12-21
 
 ### Added

@@ -4,6 +4,11 @@ Commit subjects per release, written by `scripts/generate-release-notes.sh` and
 compiled into the binary: the "What's new" dialog reads the section matching the
 running version. Only `## <version>` headings and `- ` lines are parsed.
 
+## 1.0.27
+- Save recordings as one finished MP4 on Windows, written once
+- Add an experimental built-in recorder on Linux for AMD and Intel graphics
+- Restart in the tray after playback also while WoW runs, to free memory on Linux
+
 ## 1.0.26
 - Pack the damage meter's spell icons into sheets for a smaller download
 - Skip pulls that end as they start and delete recordings too short to keep
