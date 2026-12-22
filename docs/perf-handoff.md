@@ -214,6 +214,12 @@ still, AV1, 15 s buffer), four phases of 20 s each, five without a recorder:
 | Recorder CPU (one core) | | 1.7% | 1.5% |
 | KWin CPU (one core) | 5.6% | 7.6% | 7.1% |
 
+A 50 minute dungeon run in the Flatpak (five boss recordings, 15 s buffer, no
+frame dropped): wr-capture used 2.4% of a core, and its memory rose from 100
+to 114 MB PSS over half an hour and stayed there. It is not a leak per
+recording: 40 in a row added 7.6 MB in the first ten and 1.2 MB in the other
+thirty.
+
 The game stayed at the display's limit, so this shows no cost in frame rate
 there, not what recording costs a game that is limited by the GPU. Setting the
 `vsync` CVar from an addon did not lift the limit.
