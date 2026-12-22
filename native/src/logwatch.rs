@@ -8,6 +8,9 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
+use crate::activity::SourceContext;
 use crate::domain::GameFlavor;
 use crate::parser::{ParseTimeContext, ParsedEvent, combat_log_version, event_name, parse_line};
 
@@ -29,6 +32,16 @@ impl fmt::Display for LogError {
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
         }
     }
+}
+
+/// Where a log was left and what the engine had learned from it, for the
+/// process that follows a restart in the tray.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogPosition {
+    pub path: PathBuf,
+    /// The first byte not yet handled as a complete line.
+    pub offset: u64,
+    pub context: SourceContext,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +115,39 @@ impl LogTailer {
             tailer.add(path, &metadata, true);
         }
         Ok(tailer)
+    }
+
+    pub fn flavor(&self) -> &GameFlavor {
+        &self.flavor
+    }
+
+    /// The id, path and position of every log written to lately. One that has
+    /// been quiet for a while counts too: the player may still be in its zone.
+    pub fn positions(&self) -> impl Iterator<Item = (u32, &Path, u64)> {
+        self.files
+            .iter()
+            .filter(|cursor| cursor.live_until.is_some())
+            .map(|cursor| {
+                let handled = cursor.offset - cursor.incomplete.len() as u64;
+                (cursor.id, cursor.path.as_path(), handled)
+            })
+    }
+
+    /// Continue a freshly opened log at `offset` instead of its end. Returns
+    /// its id, or `None` when this tailer does not follow it.
+    pub fn resume(&mut self, path: &Path, offset: u64) -> Option<u32> {
+        let cursor = self
+            .files
+            .iter_mut()
+            .find(|cursor| cursor.path == path && offset <= cursor.offset)?;
+        cursor.offset = offset;
+        cursor.incomplete_offset = offset;
+        cursor.checkpoint = read_checkpoint(path, offset).unwrap_or_default();
+        cursor.header_pending = offset > 0;
+        cursor.observed_len = offset;
+        cursor.observed_modified = None;
+        cursor.live_until = Some(Instant::now() + LIVE_WINDOW);
+        Some(cursor.id)
     }
 
     /// Read whatever was appended since the last poll. Errors are also

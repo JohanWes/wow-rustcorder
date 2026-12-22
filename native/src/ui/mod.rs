@@ -51,11 +51,14 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 
 use warcraft_rustcorder::config::LayoutSettings;
-use warcraft_rustcorder::coordinator::{Command, CoordinatorHandle};
+use warcraft_rustcorder::coordinator::{Command, CoordinatorHandle, Handoff};
 use warcraft_rustcorder::domain::{Category, Theme};
 
-use player::PlaybackState;
+pub use player::PlaybackState;
 use tray_backend::{TrayBackend, TrayEvent};
+
+/// What a restart in the tray hands to the new process.
+pub type ResumeState = (PlaybackState, Handoff);
 
 /// Everything `run` needs that is not the coordinator or the tray.
 pub struct ShellOptions {
@@ -97,7 +100,7 @@ thread_local! {
     /// Set by `request_quit`; the pump treats it like the tray's Quit.
     static QUIT_REQUESTED: Cell<bool> = const { Cell::new(false) };
     /// Set when the app restarts itself in the tray, read by `main` after the
-    /// loop: the playback state for the new process.
+    /// loop: the `ResumeState` for the new process, as JSON.
     static RESTART_STATE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -534,22 +537,16 @@ pub fn run(
                     }
                 }
             }
+            // The coordinator has the last word: a pull may have started since
+            // this snapshot. If it agrees, it stops with a handoff.
             if cfg!(unix)
                 && !quit_requested
-                && let Some(state) = shell
+                && shell
                     .borrow()
                     .as_ref()
-                    .and_then(|shell| shell.restart_due())
+                    .is_some_and(|shell| shell.restart_due())
             {
-                match serde_json::to_string(&state) {
-                    Ok(state) => {
-                        tracing::info!("restarting in the tray to free the player's memory");
-                        RESTART_STATE.set(Some(state));
-                        QUIT_REQUESTED.set(true);
-                        shutdown_sent.set(coordinator.borrow().send(Command::Shutdown));
-                    }
-                    Err(error) => tracing::warn!(%error, "playback state not saved"),
-                }
+                coordinator.borrow().send(Command::Restart);
             }
             // A missing tray service is itself an availability the widgets
             // need, so this reads `false` rather than skipping the fan-out.
@@ -563,8 +560,19 @@ pub fn run(
                 shell.set_tray_available(available);
                 last_tray_available.set(Some(available));
             }
-            if !coordinator_stopped.get() && coordinator.borrow().stopped.try_recv().is_ok() {
+            if !coordinator_stopped.get()
+                && let Ok(handoff) = coordinator.borrow().stopped.try_recv()
+            {
                 coordinator_stopped.set(true);
+                if !quit_requested
+                    && let Some(handoff) = handoff
+                    && let Some(shell) = shell.borrow().as_ref()
+                {
+                    tracing::info!("restarting in the tray to free the player's memory");
+                    let state: ResumeState = (shell.playback_state(), handoff);
+                    // Without its state the new process just shows its window.
+                    RESTART_STATE.set(Some(serde_json::to_string(&state).unwrap_or_default()));
+                }
                 app.quit();
             }
         });

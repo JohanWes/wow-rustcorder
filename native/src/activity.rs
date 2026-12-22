@@ -25,6 +25,8 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::ActivitySettings;
 use crate::domain::{
     ActivityDetails, BLOODLUST_DURATION_MS, Category, CombatantSummary, GameFlavor, MeterData,
@@ -223,15 +225,41 @@ impl ActivityEngine {
         state.accepts(source, occurred_at_ms)
     }
 
+    /// What this flavour's log file `source` has told so far.
+    pub fn context(&mut self, flavor: &GameFlavor, source: u32) -> SourceContext {
+        let Some(state) = self.state_mut(flavor) else {
+            return SourceContext::default();
+        };
+        state.switch_source(source);
+        SourceContext {
+            zone: state.zone.clone(),
+            me: state.me.clone(),
+        }
+    }
+
+    pub fn set_context(&mut self, flavor: &GameFlavor, source: u32, context: SourceContext) {
+        if let Some(state) = self.state_mut(flavor) {
+            state.switch_source(source);
+            state.zone = context.zone;
+            state.me = context.me;
+        }
+    }
+
+    fn state_mut(&mut self, flavor: &GameFlavor) -> Option<&mut FlavorState> {
+        match flavor {
+            GameFlavor::Retail => Some(&mut self.retail),
+            GameFlavor::Classic => Some(&mut self.classic),
+            GameFlavor::Era => Some(&mut self.era),
+            GameFlavor::Forever => Some(&mut self.forever),
+            GameFlavor::Unknown(_) => None,
+        }
+    }
+
     /// Force-end the flavour's active automatic activity. Returns no action
     /// when that flavour has none, so it can never end the wrong flavour.
     pub fn force_end(&mut self, flavor: GameFlavor, occurred_at_ms: i64) -> Vec<ActivityAction> {
-        let state = match flavor {
-            GameFlavor::Retail => &mut self.retail,
-            GameFlavor::Classic => &mut self.classic,
-            GameFlavor::Era => &mut self.era,
-            GameFlavor::Forever => &mut self.forever,
-            GameFlavor::Unknown(_) => return Vec::new(),
+        let Some(state) = self.state_mut(&flavor) else {
+            return Vec::new();
         };
         let Some(active) = state.active.take() else {
             return Vec::new();
@@ -310,8 +338,8 @@ struct FlavorState {
     me: Option<(String, String)>,
 }
 
-#[derive(Default)]
-struct SourceContext {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceContext {
     zone: Option<(u32, String)>,
     me: Option<(String, String)>,
 }

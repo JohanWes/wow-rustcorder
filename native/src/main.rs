@@ -40,7 +40,7 @@ fn main() {
     }
     #[cfg(target_os = "linux")]
     render_with_opengl();
-    let setup = match coordinator::Setup::from_environment() {
+    let mut setup = match coordinator::Setup::from_environment() {
         Ok(setup) => setup,
         Err(error) => {
             tracing_subscriber::fmt::init();
@@ -74,7 +74,15 @@ fn main() {
     }
     // Loaded once: the shell reads its startup flags, the coordinator the rest.
     let config = Config::load(&setup.config_path);
-    let options = shell_options(&setup, config.as_ref().ok());
+    let resume = std::env::args()
+        .skip_while(|arg| arg != IN_TRAY)
+        .nth(1)
+        .and_then(|state| serde_json::from_str::<ui::ResumeState>(&state).ok());
+    let resume = resume.map(|(playback, handoff)| {
+        setup.handoff = handoff;
+        playback
+    });
+    let options = shell_options(&setup, config.as_ref().ok(), resume);
 
     // One latch shared by everything that can make the shell's drain useful,
     // so a burst of wakes costs a single queued main-loop callback.
@@ -128,14 +136,18 @@ fn main() {
     std::process::exit(code);
 }
 
-/// The app passes this to itself, followed by a `PlaybackState`, when it
+/// The app passes this to itself, followed by a `ResumeState`, when it
 /// restarts in the tray (`Shell::restart_due`).
 const IN_TRAY: &str = "--in-tray";
 
 /// The shell options that come from outside the GTK loop: paths the shell
 /// launches but never reads, plus the initial interface flags read once
 /// before the loop starts (live values arrive with the first snapshot).
-fn shell_options(setup: &coordinator::Setup, config: Option<&Config>) -> ui::ShellOptions {
+fn shell_options(
+    setup: &coordinator::Setup,
+    config: Option<&Config>,
+    resume: Option<ui::PlaybackState>,
+) -> ui::ShellOptions {
     let config = config.cloned().unwrap_or_default();
     ui::ShellOptions {
         data_dir: setup.data_dir.clone(),
@@ -144,10 +156,7 @@ fn shell_options(setup: &coordinator::Setup, config: Option<&Config>) -> ui::She
         // update, which the user just watched: show the window.
         start_minimized: config.interface.start_minimized
             && !std::env::args().any(|arg| arg == "--updated"),
-        resume: std::env::args()
-            .skip_while(|arg| arg != IN_TRAY)
-            .nth(1)
-            .and_then(|state| serde_json::from_str(&state).ok()),
+        resume,
         close_to_tray: config.interface.close_to_tray,
         minimize_to_tray: config.interface.minimize_to_tray,
         theme: config.interface.theme,

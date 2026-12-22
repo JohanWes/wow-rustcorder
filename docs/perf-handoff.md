@@ -18,7 +18,7 @@ Linux, window on a 1920x1080 headless sway output, warm shader cache:
 | Window open, nothing loaded | 120-150 MB | 70 MiB | 0% |
 | Playing a recording | 210-250 MB | 360-470 MiB | 4-6% |
 | Closed to the tray after playing | 190-230 MB | as while playing | 0% |
-| The same, after the restart (30 s later, Linux) | 111-115 MB | 12 MiB | 0% |
+| The same, after the restart (10 s later, Linux) | 111-115 MB | 12 MiB | 0% |
 
 The higher idle figure is a host build, the lower one the Flatpak.
 
@@ -64,9 +64,16 @@ Elsewhere:
   glibc kept about 60 MB of the freed memory for the rest of the session:
   214 MB idle without the trim, 156 MB with it; 291 MB against 229 MB in the
   tray after playing. With a warm cache it changes nothing.
-- **The app restarts itself in the tray** (Linux) 30 s after its window is
-  closed, if a recording was played and WoW is not running: open item 1 below
-  shows that only the end of the process returns the player's memory. The new
+- **The app restarts itself in the tray** (Linux) 10 s after its window is
+  closed, if a recording was played and nothing is being recorded or saved:
+  open item 1 below shows that only the end of the process returns the
+  player's memory. With WoW running the replay buffer starts over, so the
+  wait is short: the window is often closed because the next pull is coming.
+  The new process continues the combat logs where the old one stopped. With
+  a recording open and paused, real recorders and 49 recordings in the
+  library: 237 to 141 MB of RAM, 330 to 13 MiB of video memory, no recorder
+  process for 0.25 s, and a pull started in that gap was recorded from 0.3 s
+  after its start. The new
   process builds its window ahead of time, so opening it takes 43-47 ms to the
   first frame, against 8-29 ms for the old hidden window and about 100 ms
   without that step (which would leave 62 MB and no video memory). The
@@ -83,7 +90,7 @@ Elsewhere:
 ### 1. The player keeps memory after unloading
 
 The restart in the tray (see Shipped) works around this on Linux. It still
-holds with the window open, while WoW runs, and on Windows.
+holds with the window open and on Windows.
 
 Unloading a recording stops Clapper's pipeline but keeps it; closing to the
 tray with one loaded only pauses it. Host build, same session:

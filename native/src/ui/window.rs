@@ -36,7 +36,7 @@ const DEFAULT_PLAYER_SPLIT: i32 = 400;
 
 /// How long the window stays hidden before the app restarts to free the
 /// player's memory, so that closing and reopening it is not a restart.
-const RESTART_DELAY: Duration = Duration::from_secs(30);
+const RESTART_DELAY: Duration = Duration::from_secs(10);
 
 /// Holds the application open while its window is hidden, and since when.
 type HoldGuard = Rc<RefCell<Option<(gtk4::gio::ApplicationHoldGuard, Instant)>>>;
@@ -502,23 +502,35 @@ impl Shell {
         hide_and_hold(&self.window, &self.hold_guard, &self.player);
     }
 
-    /// Whether to restart in the tray, and with what. A played recording
-    /// leaves some 150 MB of memory and 400 MB of video memory with GTK,
-    /// GStreamer and the driver, which only the end of the process returns
-    /// (`docs/perf-handoff.md`). Never while WoW runs: that would interrupt
-    /// the replay buffer.
-    pub fn restart_due(&self) -> Option<PlaybackState> {
-        let hidden = self.hold_guard.borrow().as_ref()?.1.elapsed() >= RESTART_DELAY;
+    /// Whether to restart in the tray. A played recording leaves some 150 MB
+    /// of memory and 400 MB of video memory with GTK, GStreamer and the
+    /// driver, which only the end of the process returns
+    /// (`docs/perf-handoff.md`). While WoW runs this empties the replay
+    /// buffer, so a pull in the next seconds gets a shorter lead-in.
+    pub fn restart_due(&self) -> bool {
+        let hidden = self
+            .hold_guard
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= RESTART_DELAY);
         let latest = self.latest_snapshot.borrow();
-        let snapshot = latest.as_ref()?;
-        let idle = snapshot.status == RecorderStatus::WaitingForWow
-            && snapshot.config.capture.capture_target_token.is_some()
+        let Some(snapshot) = latest.as_ref() else {
+            return false;
+        };
+        let idle = matches!(
+            snapshot.status,
+            RecorderStatus::WaitingForWow | RecorderStatus::Ready
+        ) && snapshot.config.capture.capture_target_token.is_some()
             && snapshot.problems.is_empty()
             && snapshot.work.is_none()
             && snapshot.queued_jobs == 0
             && self.settings.borrow().is_none()
             && !self.player.in_clip_mode();
-        (hidden && idle && self.player.has_backend()).then(|| self.player.playback_state())
+        hidden && idle && self.player.has_backend()
+    }
+
+    pub fn playback_state(&self) -> PlaybackState {
+        self.player.playback_state()
     }
 
     /// Continue hidden where the process before the restart was. Realizing

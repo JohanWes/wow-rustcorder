@@ -23,6 +23,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryS
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::activity::{ActivityAction, ActivityEngine, DiscardReason, RecordingDraft};
 use crate::config::{Config, ConfigError, LayoutSettings, ValidationProblem};
 use crate::domain::{
@@ -30,7 +32,7 @@ use crate::domain::{
     LibraryGame, MarkerVisibility, MediaFacts, MeterData, Outcome, Problem, RecorderStatus,
     RecordingId, RecoveryAction, WorkKind, WorkProgress,
 };
-use crate::logwatch::LogTailer;
+use crate::logwatch::{LogPosition, LogTailer};
 use crate::media_jobs::{MediaConfig, MediaControl, MediaEvent, MediaJob, MediaWorker};
 use crate::parser::{CombatEvent, ParseTimeContext, ParsedEvent, PlayerObservationKind};
 use crate::recorder::{
@@ -125,7 +127,18 @@ pub enum Command {
     },
     /// The user closed the "What's new" dialog for the running version.
     DismissReleaseNotes,
+    /// Stop with a `Handoff` for a new process, unless something is being
+    /// recorded or saved by now; the shell asks again when that is over.
+    Restart,
     Shutdown,
+}
+
+/// What a restart in the tray carries over, so that a pull that starts in
+/// between is still recorded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handoff {
+    armed: bool,
+    logs: Vec<LogPosition>,
 }
 
 /// The in-flight recording, as the UI needs it.
@@ -165,7 +178,8 @@ pub struct AppSnapshot {
 pub struct CoordinatorHandle {
     commands: Option<SyncSender<Command>>,
     pub snapshots: Receiver<Arc<AppSnapshot>>,
-    pub stopped: Receiver<()>,
+    /// Carries the handoff when a `Command::Restart` was what stopped it.
+    pub stopped: Receiver<Option<Handoff>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -229,6 +243,8 @@ pub struct Setup {
     pub poll_interval: Duration,
     /// Test-recording length; raids run four times as long.
     pub test_duration: Duration,
+    /// From the process before a restart in the tray.
+    pub handoff: Handoff,
 }
 
 impl Setup {
@@ -254,6 +270,7 @@ impl Setup {
             wow_check_interval: WOW_CHECK_INTERVAL,
             poll_interval: Duration::from_millis(50),
             test_duration: Duration::from_secs(5),
+            handoff: Handoff::default(),
         })
     }
 }
@@ -290,7 +307,7 @@ pub fn start(
             let mut coordinator = Coordinator::new(setup, config, commands_rx, snapshot_tx, wake);
             coordinator.startup();
             while coordinator.tick() {}
-            let _ = stopped_tx.try_send(());
+            let _ = stopped_tx.try_send(coordinator.handoff.take());
             coordinator.wake();
         })
         .expect("spawn coordinator thread");
@@ -382,6 +399,8 @@ pub struct Coordinator {
     pending_snapshot: Option<Arc<AppSnapshot>>,
     dirty: bool,
     stopping: bool,
+    /// Set when a restart in the tray is what stops this coordinator.
+    pub handoff: Option<Handoff>,
 }
 
 impl Coordinator {
@@ -456,6 +475,7 @@ impl Coordinator {
             pending_snapshot: None,
             dirty: true,
             stopping: false,
+            handoff: None,
         }
     }
 
@@ -493,10 +513,19 @@ impl Coordinator {
         self.publish();
 
         let tailers_ready = self.open_tailers();
+        let resumed = std::mem::take(&mut self.setup.handoff);
+        for tailer in &mut self.tailers {
+            for log in &resumed.logs {
+                if let Some(source) = tailer.resume(&log.path, log.offset) {
+                    self.engine
+                        .set_context(tailer.flavor(), source, log.context.clone());
+                }
+            }
+        }
         if self.setup_problems.is_empty() && tailers_ready {
             // Without a stored capture target the portal picker has to show
             // now. Otherwise `check_wow_running` arms once the game runs.
-            if self.config.capture.capture_target_token.is_none() {
+            if self.config.capture.capture_target_token.is_none() || resumed.armed {
                 self.arm();
             } else {
                 self.standby = true;
@@ -540,12 +569,44 @@ impl Coordinator {
             }
         }
         for command in batch {
-            if command == Command::Shutdown {
-                return true;
+            match command {
+                Command::Shutdown => return true,
+                Command::Restart if self.is_idle() => {
+                    self.handoff = Some(self.make_handoff());
+                    return true;
+                }
+                Command::Restart => {}
+                command => self.handle_command(command),
             }
-            self.handle_command(command);
         }
         false
+    }
+
+    /// Nothing is being recorded, saved or waiting to be.
+    fn is_idle(&self) -> bool {
+        !self.capture_in_flight()
+            && self.deferred_begin.is_none()
+            && self.pending_test_end.is_none()
+            && self.media_busy.is_none()
+            && self.finalize_queue.is_empty()
+            && self.user_queue.is_empty()
+    }
+
+    fn make_handoff(&mut self) -> Handoff {
+        let mut logs = Vec::new();
+        for tailer in &self.tailers {
+            for (source, path, offset) in tailer.positions() {
+                logs.push(LogPosition {
+                    path: path.to_owned(),
+                    offset,
+                    context: self.engine.context(tailer.flavor(), source),
+                });
+            }
+        }
+        Handoff {
+            armed: self.armed,
+            logs,
+        }
     }
 
     /// How long a tick waits for a command. In standby WoW is not running and
@@ -629,7 +690,8 @@ impl Coordinator {
                     self.patch_config(draft);
                 }
             }
-            Command::Shutdown => {}
+            // Handled by `drain_commands`.
+            Command::Restart | Command::Shutdown => {}
         }
     }
 
@@ -2348,6 +2410,7 @@ mod tests {
                     wow_check_interval: Duration::from_secs(5),
                     poll_interval: Duration::from_millis(5),
                     test_duration: Duration::from_millis(200),
+                    handoff: super::Handoff::default(),
                 },
                 Ok(Config::default()),
                 commands_rx,
@@ -2457,6 +2520,7 @@ mod tests {
                     wow_check_interval: Duration::from_secs(5),
                     poll_interval: Duration::from_millis(5),
                     test_duration: Duration::from_millis(200),
+                    handoff: super::Handoff::default(),
                 },
                 Ok(Config::default()),
                 commands_rx,

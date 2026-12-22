@@ -23,7 +23,7 @@ use warcraft_rustcorder::config::{
     ManualSettings, StorageSettings,
 };
 use warcraft_rustcorder::coordinator::{
-    AppSnapshot, ClipRange, Command, Coordinator, Setup, start,
+    AppSnapshot, ClipRange, Command, Coordinator, Handoff, Setup, start,
 };
 use warcraft_rustcorder::domain::{
     Category, MeterFight, MeterMetric, Outcome, RecorderStatus, StorageLimit, TimelineKind,
@@ -192,6 +192,7 @@ fn setup(root: &Path) -> Setup {
         wow_check_interval: Duration::from_millis(50),
         poll_interval: Duration::from_millis(5),
         test_duration: Duration::from_millis(200),
+        handoff: Handoff::default(),
     }
 }
 
@@ -760,6 +761,58 @@ fn replay_buffer_waits_for_wow_to_run() {
     // Launching WoW rewrites its client logs; the next check arms.
     fs::write(log_dir.join("gx.log"), b"App is foreground\n").unwrap();
     harness.pump(|snapshot| snapshot.status == RecorderStatus::Ready);
+}
+
+/// A restart in the tray waits for a recording to end, and a pull that starts
+/// while no process is running is still recorded, in its zone.
+#[test]
+fn a_pull_that_starts_during_a_restart_is_recorded() {
+    let mut harness = Harness::new("tray-restart");
+    let at = now_unix_ms();
+    harness.log(&[line(at, "ZONE_CHANGE,9999,\"Test Raid\",16")]);
+    harness.log(&raid_start(at));
+    harness.pump(|snapshot| snapshot.active.is_some());
+    harness.send(Command::Restart);
+    assert!(harness.coordinator.tick(), "restarted during a recording");
+    harness.log(&[raid_end(now_unix_ms(), false)]);
+    harness.pump(|snapshot| snapshot.status == RecorderStatus::Ready);
+
+    harness.send(Command::Restart);
+    assert!(!harness.coordinator.tick(), "did not stop for the restart");
+    let mut setup = setup(&harness.root);
+    setup.handoff = harness.coordinator.handoff.take().expect("a handoff");
+    harness.log(&[line(
+        now_unix_ms(),
+        "ENCOUNTER_START,999999,\"Unlisted Encounter\",16,20,9999",
+    )]);
+    harness.log(&player_lines(now_unix_ms()));
+    let (root, library, capture_root, log_file) = (
+        harness.root.clone(),
+        harness.library.clone(),
+        harness.capture_root.clone(),
+        harness.log_file.clone(),
+    );
+    drop(harness);
+
+    let mut harness =
+        Harness::attach_until(setup, root, library, capture_root, log_file, |snapshot| {
+            snapshot.active.is_some()
+        });
+    harness.log(&[line(
+        now_unix_ms(),
+        "ENCOUNTER_END,999999,\"Unlisted Encounter\",16,20,1",
+    )]);
+    harness.pump(|snapshot| snapshot.status == RecorderStatus::Ready);
+    let entries = harness.entries_of(&Category::Raids);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.title.contains("Unlisted Encounter"))
+        .expect("the pull that started during the restart");
+    assert!(
+        format!("{:?}", entry.details).contains("Test Raid"),
+        "the zone was lost: {:?}",
+        entry.details
+    );
 }
 
 #[test]
