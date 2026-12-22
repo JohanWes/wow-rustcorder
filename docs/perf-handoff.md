@@ -224,6 +224,12 @@ The game stayed at the display's limit, so this shows no cost in frame rate
 there, not what recording costs a game that is limited by the GPU. Setting the
 `vsync` CVar from an addon did not lift the limit.
 
+On Windows (test VM with the CPU's Radeon 610M, 1920x1080 at 60 fps, HEVC at 20
+Mbps) it used 2.2% of a core, 126 MB of RAM and 83 MB of video memory. H.264
+and HEVC recordings from AMD's hardware encoders decode cleanly, play, seek
+and clip. AV1 on Windows, NVIDIA and Intel have not been tried with the
+recorder's own MP4 writer.
+
 - The encoder's load reads higher (73% against 37%) because the GPU runs it at
   half the clock for the same work.
 - FFmpeg's `fast` AAC coder and mixing every 20 ms instead of 10 took the audio
