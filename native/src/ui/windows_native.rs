@@ -29,6 +29,11 @@
 //! top-left corner of the primary monitor and then only resizes. What lies off
 //! every monitor is not drawn, so a window filling a larger second monitor
 //! would be cut off: the helper is kept on the window's own monitor.
+//!
+//! GTK reads the work area at startup and when the displays change, and never
+//! lets a maximized window be smaller than that. A taskbar that reserves its
+//! space later (DisplayFusion's, or any other app bar) was therefore covered:
+//! GTK is made to read it again whenever it changed.
 
 use std::cell::{Cell, RefCell};
 
@@ -40,20 +45,22 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow, SetWindowRgn,
 };
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, KEYEVENTF_KEYUP, VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT,
     VK_RWIN, VK_SHIFT, VK_UP, keybd_event,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FindWindowExW, GW_OWNER, GetCursorPos, GetWindow, GetWindowRect, HHOOK,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IsIconic, IsZoomed, KBDLLHOOKSTRUCT, PostMessageW, SC_KEYMENU, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL,
-    WM_ACTIVATE, WM_APP, WM_DESTROY, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_MOVING,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_WINDOWPOSCHANGED,
+    CallNextHookEx, FindWindowExW, GW_OWNER, GetCursorPos, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, HHOOK, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsZoomed, KBDLLHOOKSTRUCT,
+    PostMessageW, SC_KEYMENU, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WA_INACTIVE, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_MOVING,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_WINDOWPOSCHANGED,
 };
 
 const MIN_FONT_POINTS: i32 = 11;
@@ -93,6 +100,8 @@ struct Drag {
     /// Where a half-screen window came from, for Win+Down.
     restore_origin: Cell<Option<(i32, i32)>>,
     tiled: Cell<Option<Side>>,
+    /// Edges of the work area GTK last read.
+    work_area: Cell<(i32, i32, i32, i32)>,
     hwnd: Cell<HWND>,
     hook: Cell<HHOOK>,
 }
@@ -404,6 +413,12 @@ unsafe extern "system" fn subclass_proc(
                 }
                 hit
             }
+            // Windows asks for the size limits before maximizing, so this also
+            // catches a change nobody announced.
+            WM_GETMINMAXINFO | WM_SETTINGCHANGE => {
+                follow_work_area(hwnd);
+                DefSubclassProc(hwnd, message, wparam, lparam)
+            }
             WM_WINDOWPOSCHANGED => {
                 // First, since GTK may draw the new size right away.
                 move_gl_helper(hwnd);
@@ -440,6 +455,7 @@ unsafe extern "system" fn subclass_proc(
                 result
             }
             WM_ACTIVATE => {
+                follow_work_area(hwnd);
                 set_keyboard_hook(wparam & 0xFFFF != WA_INACTIVE as WPARAM);
                 DefSubclassProc(hwnd, message, wparam, lparam)
             }
@@ -662,6 +678,62 @@ fn frame_and_work_area(hwnd: HWND) -> Option<(RECT, RECT)> {
         }
     }
     Some((frame, info.rcWork))
+}
+
+/// Has GTK read the work areas again if this monitor's changed, and refits a
+/// maximized window to it.
+fn follow_work_area(hwnd: HWND) {
+    let Some((_, work)) = frame_and_work_area(hwnd) else {
+        return;
+    };
+    let edges = (work.left, work.top, work.right, work.bottom);
+    if DRAG.with(|drag| drag.work_area.replace(edges)) == edges {
+        return;
+    }
+    // SAFETY: a message to GTK's own hidden window on this thread, which
+    // answers it by reading the monitors again.
+    unsafe {
+        let mut listener = std::ptr::null_mut();
+        loop {
+            let class = windows_sys::w!("GdkDisplayChange");
+            listener = FindWindowExW(std::ptr::null_mut(), listener, class, std::ptr::null());
+            if listener.is_null() {
+                break;
+            }
+            // Other GTK apps have one too.
+            if GetWindowThreadProcessId(listener, std::ptr::null_mut()) == GetCurrentThreadId() {
+                SendMessageW(listener, WM_DISPLAYCHANGE, 0, 0);
+                break;
+            }
+        }
+    }
+    // Once Windows and GTK are done with the current message.
+    gtk4::glib::idle_add_local_once(move || fill_work_area(hwnd));
+}
+
+/// Refits the maximized window, but not the player's fullscreen, which does
+/// cover the taskbar.
+fn fill_work_area(hwnd: HWND) {
+    let mut maximized = false;
+    with_window(|window| maximized = window.is_maximized() && !window.is_fullscreen());
+    // SAFETY: our own HWND.
+    if !maximized || unsafe { IsIconic(hwnd) } != 0 {
+        return;
+    }
+    if let Some((_, work)) = frame_and_work_area(hwnd) {
+        // SAFETY: moving and resizing our own window.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                work.left,
+                work.top,
+                work.right - work.left,
+                work.bottom - work.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 /// Back to the size and place the window had before it was tiled.
