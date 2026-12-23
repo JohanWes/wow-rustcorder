@@ -7,6 +7,12 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## 1.0.28 - 2026-12-23
+
+### Fixed
+- Windows: the maximized window no longer covers a taskbar that reserved its
+  space after the app started, such as DisplayFusion's.
+
 ## 1.0.27 - 2026-12-22
 
 ### Added

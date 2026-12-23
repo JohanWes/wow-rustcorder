@@ -4,6 +4,9 @@ Commit subjects per release, written by `scripts/generate-release-notes.sh` and
 compiled into the binary: the "What's new" dialog reads the section matching the
 running version. Only `## <version>` headings and `- ` lines are parsed.
 
+## 1.0.28
+- Keep the maximized window off taskbars like DisplayFusion's on Windows
+
 ## 1.0.27
 - Save recordings as one finished MP4 on Windows, written once
 - Add an experimental built-in recorder on Linux for AMD and Intel graphics
