@@ -150,7 +150,15 @@ window.wr-light .wr-class-warrior { color: #7d5f36; }
   color: alpha(#ffffff, 0.55);
 }
 
+/* The menu opens on the theme's own popover background. */
+.wr-meter popover label {
+  color: inherit;
+  font-size: 1rem;
+  font-weight: inherit;
+}
+
 .wr-meter-header button {
+  color: #ffffff;
   min-width: 18px;
   min-height: 18px;
   padding: 0 4px;

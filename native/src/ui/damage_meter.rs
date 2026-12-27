@@ -25,7 +25,7 @@ use warcraft_rustcorder::meter::{
 use warcraft_rustcorder::spelldb::SpellDb;
 
 use super::filters::class_css_class;
-use super::format_clock;
+use super::{format_clock, icon_button};
 
 /// Raid-marker values (`destRaidFlags & 0xff`) in display order.
 const MARKERS: [(u8, &str); 8] = [
@@ -419,6 +419,15 @@ fn set_text_if_changed(label: &gtk4::Label, text: &str) {
     }
 }
 
+/// A player's name without the realm. Other units keep the hyphens in theirs.
+fn shown_name<'a>(guid: &str, name: &'a str) -> &'a str {
+    if guid.starts_with("Player-") {
+        super::timeline::plain_name(name)
+    } else {
+        name
+    }
+}
+
 /// The active target filter, applied to target rows only: by name across all
 /// markers, or by marker across all names.
 fn matches_target(entry: &ProjectedEntry, target: &TargetSel) -> bool {
@@ -433,7 +442,9 @@ struct Inner {
     root: gtk4::Box,
     header: gtk4::Box,
     title: gtk4::Label,
-    context_menu: gtk4::PopoverMenu,
+    /// Shown inside a breakdown, one level per click.
+    back: gtk4::Button,
+    menu: gtk4::MenuButton,
     content: gtk4::Box,
     scroller: gtk4::ScrolledWindow,
     grip: gtk4::Label,
@@ -526,16 +537,17 @@ impl DamageMeter {
         // width contributor, so the explicit root widths from resizing can
         // govern.
         title.set_max_width_chars(1);
-        let context_menu = gtk4::PopoverMenu::from_model(None::<&gtk4::gio::Menu>);
-        context_menu.set_parent(&title);
-        context_menu.set_position(gtk4::PositionType::Bottom);
-        context_menu.set_has_arrow(false);
-        context_menu.update_property(&[gtk4::accessible::Property::Label("Meter options")]);
-        let close = gtk4::Button::from_icon_name("window-close-symbolic");
-        close.add_css_class("flat");
-        close.set_tooltip_text(Some("Hide meter"));
-        close.update_property(&[gtk4::accessible::Property::Label("Hide meter")]);
+        let back = icon_button("go-previous-symbolic", "Back");
+        back.set_visible(false);
+        let menu = gtk4::MenuButton::new();
+        menu.set_icon_name("open-menu-symbolic");
+        menu.add_css_class("flat");
+        menu.set_tooltip_text(Some("Meter options"));
+        menu.update_property(&[gtk4::accessible::Property::Label("Meter options")]);
+        let close = icon_button("window-close-symbolic", "Hide meter");
+        header.append(&back);
         header.append(&title);
+        header.append(&menu);
         header.append(&close);
 
         let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -600,7 +612,8 @@ impl DamageMeter {
             root,
             header,
             title,
-            context_menu,
+            back,
+            menu,
             content,
             scroller,
             grip,
@@ -862,17 +875,24 @@ impl Inner {
         overlay.add_controller(drag);
     }
 
-    /// Secondary click on the title opens meter options; elsewhere on the
-    /// panel it returns an open actor breakdown to the ranking.
+    /// The header's buttons, and the secondary click that does the same: on
+    /// the title it opens the options, elsewhere on the panel it goes back.
     fn connect_clicks(self: &Rc<Self>) {
+        // The model is only built as the menu opens.
+        let this = Rc::clone(self);
+        self.menu.set_create_popup_func(move |button| {
+            button.set_menu_model(Some(&this.menu_model()));
+        });
+        let this = Rc::clone(self);
+        self.back.connect_clicked(move |_| {
+            this.go_back();
+        });
+
         let menu_click = gtk4::GestureClick::new();
         menu_click.set_button(gtk4::gdk::BUTTON_SECONDARY);
         let this = Rc::clone(self);
-        menu_click.connect_pressed(move |gesture, _, x, y| {
-            this.context_menu.set_menu_model(Some(&this.menu_model()));
-            this.context_menu
-                .set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            this.context_menu.popup();
+        menu_click.connect_pressed(move |gesture, _, _, _| {
+            this.menu.popup();
             gesture.set_state(gtk4::EventSequenceState::Claimed);
         });
         self.title.add_controller(menu_click);
@@ -881,18 +901,20 @@ impl Inner {
         back_click.set_button(gtk4::gdk::BUTTON_SECONDARY);
         let this = Rc::clone(self);
         back_click.connect_pressed(move |gesture, _, _, _| {
-            // One level per click: spell detail, then actor breakdown.
-            if this.spell.borrow().is_some() {
-                this.spell.replace(None);
-            } else if this.breakdown.borrow().is_some() {
-                this.breakdown.replace(None);
-            } else {
-                return;
+            if this.go_back() {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
             }
-            this.refresh();
-            gesture.set_state(gtk4::EventSequenceState::Claimed);
         });
         self.root.add_controller(back_click);
+    }
+
+    /// One level up: from a spell detail to its actor, then to the ranking.
+    fn go_back(self: &Rc<Self>) -> bool {
+        if self.spell.take().is_none() && self.breakdown.take().is_none() {
+            return false;
+        }
+        self.refresh();
+        true
     }
 
     fn set_view(self: &Rc<Self>, view: View) {
@@ -948,8 +970,9 @@ impl Inner {
         self.dirty.set(false);
         self.sync_action_states();
         let fight = self.selected_fight();
+        // Content first: it closes a breakdown whose actor or spell is gone.
+        self.rebuild_content(fight.as_ref());
         self.rebuild_title(fight.as_ref());
-        self.rebuild_content(fight);
     }
 
     /// A playhead refresh, throttled: the first move renders at once and
@@ -1004,7 +1027,8 @@ impl Inner {
         }
     }
 
-    /// Header text: `{mm:ss} {view}`, with the target appended when filtered.
+    /// Header text: `{mm:ss} {view}`, with the target appended when filtered
+    /// and, inside a breakdown, the player and spell it belongs to.
     fn rebuild_title(&self, fight: Option<&MeterProjection>) {
         let view = self.view.get();
         let label = view_label(view);
@@ -1015,9 +1039,22 @@ impl Inner {
             (View::Metric(_), Some(target)) => format!("{label} to {target}"),
             (_, _) => label.to_owned(),
         };
-        let title = match self.spell.borrow().as_deref() {
-            Some(spell) => format!("{title} — {spell}"),
-            None => title,
+        let breakdown = self.breakdown.borrow();
+        let actor = breakdown.as_deref().and_then(|guid| {
+            let fight = fight?;
+            let actors = fight.actors.iter().map(|actor| (&actor.guid, &actor.name));
+            let deaths = fight.deaths.iter().map(|death| (&death.guid, &death.name));
+            actors
+                .chain(deaths)
+                .find(|(candidate, _)| *candidate == guid)
+                .map(|(guid, name)| shown_name(guid, name))
+        });
+        self.back.set_visible(actor.is_some());
+        // The panel is narrow: a spell says more than the view it is part of.
+        let title = match (actor, self.spell.borrow().as_deref()) {
+            (Some(actor), Some(spell)) => format!("{actor} — {spell}"),
+            (Some(actor), None) => format!("{actor} — {title}"),
+            (None, _) => title,
         };
         match fight {
             Some(fight) => self
@@ -1125,7 +1162,7 @@ impl Inner {
         (names.into_iter().collect(), markers)
     }
 
-    fn rebuild_content(self: &Rc<Self>, fight: Option<MeterProjection>) {
+    fn rebuild_content(self: &Rc<Self>, fight: Option<&MeterProjection>) {
         let Some(fight) = fight else {
             let has_fights = self
                 .entry
@@ -1142,7 +1179,7 @@ impl Inner {
         let view = self.view.get();
         let breakdown = self.breakdown.borrow().clone();
         if view == View::Deaths {
-            self.rebuild_deaths(&fight, breakdown.as_deref());
+            self.rebuild_deaths(fight, breakdown.as_deref());
             return;
         }
         let actor = breakdown
@@ -1155,8 +1192,8 @@ impl Inner {
         }
         let View::Metric(metric) = view else {
             match actor {
-                Some(actor) => self.rebuild_buffs(actor, &fight),
-                None => self.rebuild_buff_ranking(&fight),
+                Some(actor) => self.rebuild_buffs(actor, fight),
+                None => self.rebuild_buff_ranking(fight),
             }
             return;
         };
@@ -1187,7 +1224,7 @@ impl Inner {
             return;
         }
         ranked.sort_by_key(|(_, total)| std::cmp::Reverse(*total));
-        self.rebuild_ranking(&fight, &ranked, metric);
+        self.rebuild_ranking(fight, &ranked, metric);
     }
 
     /// Dense ranked buttons: class-colored fill behind white labels, compact
@@ -1242,7 +1279,7 @@ impl Inner {
         Line::Bar(Bar {
             key: format!("r:{guid}"),
             class: self.class_for(guid),
-            left: format!("{}. {name}", rank + 1),
+            left: format!("{}. {}", rank + 1, shown_name(guid, name)),
             right,
             fraction,
             spell_icon: false,
