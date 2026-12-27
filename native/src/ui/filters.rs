@@ -74,7 +74,10 @@ impl Chip {
             GROUP_SPEC => "wr-chip-spec",
             GROUP_ZONE | GROUP_DUNGEON | GROUP_ENCOUNTER => "wr-chip-place",
             GROUP_AFFIX => "wr-chip-affix",
-            GROUP_RESULT => "wr-chip-result",
+            GROUP_RESULT => match self.label.as_str() {
+                "Wipe" | "Loss" | "Abandoned" | "Depleted" => "wr-chip-loss",
+                _ => "wr-chip-win",
+            },
             GROUP_DIFFICULTY_LFR..=GROUP_DIFFICULTY_MYTHIC => "wr-chip-difficulty",
             _ => "wr-chip-misc",
         }
@@ -227,7 +230,6 @@ fn raid_difficulty(id: u32) -> Option<Chip> {
 
 /// Narrow the available suggestions: case-insensitive substring on the label,
 /// excluding already-selected labels.
-/// Typing narrows only; it does not filter rows until a suggestion is chosen.
 pub fn narrow(available: &[Chip], query: &str, selected: &[Chip], limit: usize) -> Vec<Chip> {
     let needle = query.trim().to_lowercase();
     available
@@ -251,6 +253,14 @@ pub fn row_matches(
 ) -> bool {
     range.is_none_or(|(start, end)| start_unix_ms >= start && start_unix_ms <= end)
         && selected.iter().all(|chip| combined.contains(chip))
+}
+
+/// The typed text filters rows by itself: every word of the lowercase `query`
+/// must occur in one of the row's texts.
+pub fn text_matches<'a>(texts: impl Iterator<Item = &'a str> + Clone, query: &str) -> bool {
+    query
+        .split_whitespace()
+        .all(|word| texts.clone().any(|text| text.to_lowercase().contains(word)))
 }
 
 /// The union of suggestions over an activity's primary entry and its POVs.
@@ -430,6 +440,16 @@ mod tests {
         // Date range is inclusive and only applied when both endpoints exist.
         assert!(row_matches(&combined, 1_000, &[], Some((1_000, 2_000))));
         assert!(!row_matches(&combined, 999, &[], Some((1_000, 2_000))));
+    }
+
+    #[test]
+    fn typed_words_must_all_occur_in_the_row() {
+        let texts = ["Raszageth", "Vault of the Incarnates", "Mythic"];
+        let matches = |query| text_matches(texts.into_iter(), query);
+        assert!(matches(""));
+        assert!(matches("vault of"));
+        assert!(matches("mythic rasz"));
+        assert!(!matches("rasz heroic"));
     }
 
     #[test]

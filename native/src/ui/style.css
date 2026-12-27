@@ -79,7 +79,8 @@
 .wr-chip.wr-chip-spec { background-color: alpha(@purple_3, 0.25); }
 .wr-chip.wr-chip-place { background-color: alpha(@green_3, 0.25); }
 .wr-chip.wr-chip-affix { background-color: alpha(@orange_3, 0.25); }
-.wr-chip.wr-chip-result { background-color: alpha(@red_3, 0.25); }
+.wr-chip.wr-chip-win { background-color: alpha(@green_3, 0.25); }
+.wr-chip.wr-chip-loss { background-color: alpha(@red_3, 0.25); }
 .wr-chip.wr-chip-difficulty { background-color: alpha(@yellow_3, 0.30); }
 
 .wr-chip:hover {

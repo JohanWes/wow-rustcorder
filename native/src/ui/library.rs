@@ -113,6 +113,33 @@ struct RowModel {
     combined: BTreeSet<Chip>,
 }
 
+impl RowModel {
+    /// What a search looks through: the suggestions plus the row's own cells.
+    fn texts(&self) -> impl Iterator<Item = &str> + Clone {
+        let cells = [
+            &self.details,
+            &self.encounter,
+            &self.place,
+            &self.kind,
+            &self.source,
+        ];
+        self.combined
+            .iter()
+            .map(|chip| chip.label.as_str())
+            .chain(cells.into_iter().map(String::as_str))
+            .chain(self.tag.as_deref())
+    }
+
+    /// The recording in a sentence, such as "Raszageth from 2026-10-26 21:33".
+    fn name(&self) -> String {
+        let what = [&self.encounter, &self.place, &self.source, &self.details]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .map_or("the recording", String::as_str);
+        format!("{what} from {}", format_date(self.date_ms))
+    }
+}
+
 fn row_of(item: &glib::Object) -> Rc<RowModel> {
     item.downcast_ref::<BoxedAnyObject>()
         .expect("library rows are BoxedAnyObject")
@@ -412,6 +439,8 @@ fn category_fields(entry: &LibraryEntry, family: Family) -> CategoryFields {
 struct State {
     selected_chips: RefCell<Vec<Chip>>,
     date_range: Cell<Option<(i64, i64)>>,
+    /// The typed search text, trimmed and in lowercase.
+    query: RefCell<String>,
     available: RefCell<Vec<Chip>>,
     suggestions_dirty: Cell<bool>,
     suggestions_active: Cell<bool>,
@@ -496,7 +525,7 @@ impl Library {
         let filtered_empty = adw::StatusPage::new();
         filtered_empty.set_title("No matches");
         filtered_empty.set_description(Some(
-            "The selected chips and date range removed every recording.",
+            "No recording in this category fits the search and filters.",
         ));
         filtered_empty.set_vexpand(true);
 
@@ -547,6 +576,7 @@ impl Library {
         suggestion_popover.set_can_focus(false);
         suggestion_popover.set_has_arrow(false);
         suggestion_popover.set_position(gtk4::PositionType::Bottom);
+        suggestion_popover.set_halign(gtk4::Align::Start);
         suggestion_popover.set_child(Some(&suggestion_scroll));
 
         let date = build_date_control();
@@ -634,6 +664,7 @@ impl Library {
             state: State {
                 selected_chips: RefCell::new(Vec::new()),
                 date_range: Cell::new(None),
+                query: RefCell::new(String::new()),
                 available: RefCell::new(Vec::new()),
                 suggestions_dirty: Cell::new(true),
                 suggestions_active: Cell::new(false),
@@ -694,7 +725,7 @@ impl Inner {
                 row.date_ms,
                 &chips,
                 this.state.date_range.get(),
-            )
+            ) && filters::text_matches(row.texts(), &this.state.query.borrow())
         });
         // React to filter results: empty state, suggestions, and the footer.
         let this = Rc::clone(self);
@@ -716,8 +747,13 @@ impl Inner {
         // Typing brings dismissed suggestions back.
         let this = Rc::clone(self);
         let tracker = focus.clone();
-        self.search.connect_changed(move |_| {
+        self.search.connect_changed(move |search| {
             this.state.suggestions_active.set(tracker.contains_focus());
+            let query = search.text().trim().to_lowercase();
+            if *this.state.query.borrow() != query {
+                this.state.query.replace(query);
+                this.filter.changed(gtk4::FilterChange::Different);
+            }
             this.refresh_suggestion_popover();
         });
         let this = Rc::clone(self);
@@ -1070,12 +1106,16 @@ impl Inner {
         } else {
             String::new()
         };
+        let what = match selected.as_slice() {
+            [row] => row.name(),
+            _ => format!("{rows} recordings"),
+        };
         let body = format!(
-            "Delete {rows} recording{}{viewpoints}? This permanently removes the media \
-             files and their metadata sidecars.",
-            plural(rows),
+            "Delete {what}{viewpoints}? This permanently removes the media files and \
+             their metadata sidecars.",
         );
-        let dialog = adw::AlertDialog::new(Some("Delete recordings"), Some(&body));
+        let heading = format!("Delete recording{}", plural(rows));
+        let dialog = adw::AlertDialog::new(Some(&heading), Some(&body));
         dialog.add_response("cancel", "Cancel");
         dialog.add_response("delete", "Delete");
         dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
