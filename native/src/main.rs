@@ -133,7 +133,21 @@ fn main() {
             .unwrap_or_else(|error| error);
         tracing::error!(%error, "cannot restart in the tray");
     }
-    std::process::exit(code);
+    exit(code)
+}
+
+/// GStreamer's and Mesa's threads outlive the GTK loop once a recording was
+/// played. `std::process::exit` would run the C libraries' exit handlers under
+/// them, which crashed when quitting during playback; everything worth saving
+/// is on disk by now. Windows ends the other threads before its handlers.
+fn exit(code: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: ends the process without running any more of its code.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(windows)]
+    std::process::exit(code)
 }
 
 /// The app passes this to itself, followed by a `ResumeState`, when it
