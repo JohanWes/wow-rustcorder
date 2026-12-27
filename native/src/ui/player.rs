@@ -35,6 +35,14 @@ const SEEK_STEP_SECONDS: f64 = 5.0;
 /// idle is checked. One repeating source beats re-arming a timer per motion.
 const IDLE_HIDE: Duration = Duration::from_millis(1400);
 const IDLE_TICK: Duration = Duration::from_millis(250);
+/// Seek track widths at which the optional controls go and come back. What
+/// they free up lies between the two, so they cannot flip back and forth.
+const CRAMPED_TRACK_WIDTH: i32 = 160;
+const ROOMY_TRACK_WIDTH: i32 = 400;
+/// The seek track's minimum once they are gone. With them it has none: that
+/// would make the window too wide for half of a 1920 px screen.
+const MIN_TRACK_WIDTH: i32 = 100;
+
 type VideoDimensionsHandler = Rc<dyn Fn(u32, u32)>;
 
 /// What a restart in the tray carries over to the new process.
@@ -75,6 +83,7 @@ struct Inner {
     mute_button: gtk4::Button,
     volume_scale: gtk4::Scale,
     pov_dropdown: gtk4::DropDown,
+    review_controls: gtk4::Box,
     clip_button: gtk4::Button,
     clip_actions: gtk4::Box,
     meter_button: gtk4::ToggleButton,
@@ -264,12 +273,19 @@ impl Player {
             controls.append(widget);
         }
         controls.append(&timeline.widget);
+        // Everything that makes way for the clip controls.
+        let review_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         for widget in [
             speed_button.upcast_ref::<gtk4::Widget>(),
             previous_marker_button.upcast_ref(),
             marker_button.upcast_ref(),
             next_marker_button.upcast_ref(),
             meter_button.upcast_ref(),
+        ] {
+            review_controls.append(widget);
+        }
+        for widget in [
+            review_controls.upcast_ref::<gtk4::Widget>(),
             clip_button.upcast_ref(),
             clip_actions.upcast_ref(),
             pov_dropdown.upcast_ref(),
@@ -307,6 +323,7 @@ impl Player {
             mute_button,
             volume_scale,
             pov_dropdown,
+            review_controls,
             clip_button,
             clip_actions,
             marker_button,
@@ -658,6 +675,25 @@ impl Inner {
                 SeekMode::Settle
             };
             this.request_seek(ms as f64 / 1_000.0, mode);
+            // In clip mode the pointer may be dragging one of the handles.
+            this.show_clip_range();
+        });
+        // In a narrow window the volume slider and the speed button give their
+        // place to the seek track.
+        let this = Rc::clone(self);
+        self.timeline.widget.connect_resize(move |_, width, _| {
+            let visible = width > CRAMPED_TRACK_WIDTH;
+            if visible && width < ROOMY_TRACK_WIDTH {
+                return;
+            }
+            // Not during the layout pass this reports.
+            let this = Rc::clone(&this);
+            gtk4::glib::idle_add_local_once(move || {
+                this.volume_scale.set_visible(visible);
+                this.speed_button.set_visible(visible);
+                let minimum = if visible { 0 } else { MIN_TRACK_WIDTH };
+                this.timeline.widget.set_content_width(minimum);
+            });
         });
         let this = Rc::clone(self);
         self.previous_marker_button
@@ -762,6 +798,7 @@ impl Inner {
         }
 
         // New activity: stop, leave clip mode, and seek to zero.
+        self.exit_clip_mode();
         *self.povs.borrow_mut() = povs;
         self.position_seconds.set(0.0);
         self.load_pov(&chosen, false, true);
@@ -1238,12 +1275,16 @@ impl Inner {
         let duration_ms = self.duration_ms.get();
         self.timeline.set_position(position_ms);
         self.meter.set_position(position_ms);
+        // The clip range has the clock's place.
+        if self.clip_mode.get() {
+            return;
+        }
         let rendered = (position_ms / 1_000, duration_ms);
         let previous = self.time_label_state.replace(Some(rendered));
         if previous != Some(rendered) {
             let duration = super::format_clock(duration_ms);
             if previous.is_none_or(|(_, previous_duration)| previous_duration != duration_ms) {
-                self.reserve_time_label(&duration);
+                self.reserve_time_label(&format!("{duration} / {duration}"));
             }
             // The media can run a moment past the sidecar's duration; the
             // clock stops at it instead of reading "1:18 / 1:17".
@@ -1254,14 +1295,28 @@ impl Inner {
         }
     }
 
+    /// While clipping, the clock shows the range's start, end and length.
+    fn show_clip_range(&self) {
+        let Some(range) = self.timeline.clip().filter(|_| self.clip_mode.get()) else {
+            return;
+        };
+        let length_ms = (range.end_ms / 1_000 - range.start_ms / 1_000) * 1_000;
+        self.time_label.set_text(&format!(
+            "{} – {} ({})",
+            super::format_clock(range.start_ms),
+            super::format_clock(range.end_ms),
+            super::format_clock(length_ms),
+        ));
+    }
+
     /// Give the clock the width of its longest text for this recording. The
     /// seek track takes whatever the row has left, so a clock that grew a
     /// digit at 10:00 or 1:00:00 would shrink the track under the pointer and
     /// make that exact spot impossible to drag to.
-    fn reserve_time_label(&self, duration: &str) {
-        // The shown position never exceeds the duration, and digits are
-        // tabular, so the duration's own shape in zeros is the widest text.
-        let widest: String = duration
+    fn reserve_time_label(&self, longest: &str) {
+        // No shown time exceeds the duration, and digits are tabular, so the
+        // text for the duration itself, in zeros, is the widest one.
+        let widest: String = longest
             .chars()
             .map(|character| {
                 if character.is_ascii_digit() {
@@ -1272,7 +1327,7 @@ impl Inner {
             })
             .collect();
         self.time_label.set_size_request(-1, -1);
-        self.time_label.set_text(&format!("{widest} / {widest}"));
+        self.time_label.set_text(&widest);
         let (_, natural, _, _) = self.time_label.measure(gtk4::Orientation::Horizontal, -1);
         self.time_label.set_size_request(natural, -1);
     }
@@ -1490,15 +1545,25 @@ impl Inner {
             position_ms,
             self.duration_ms.get(),
         )));
+        self.review_controls.set_visible(false);
         self.clip_button.set_visible(false);
         self.clip_actions.set_visible(true);
+        let duration = super::format_clock(self.duration_ms.get());
+        self.reserve_time_label(&format!("{duration} – {duration} ({duration})"));
+        self.show_clip_range();
     }
 
     fn exit_clip_mode(&self) {
-        self.clip_mode.set(false);
+        if !self.clip_mode.replace(false) {
+            return;
+        }
         self.timeline.set_clip(None);
+        self.review_controls.set_visible(true);
         self.clip_button.set_visible(true);
         self.clip_actions.set_visible(false);
+        // Back to the clock, at the clock's own width.
+        self.time_label_state.set(None);
+        self.show_position(self.position_seconds.get());
     }
 
     fn create_clip(&self) {

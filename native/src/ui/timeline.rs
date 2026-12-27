@@ -172,7 +172,9 @@ pub fn hover_label(
 // --- Widget ---
 
 const TRACK_HEIGHT: i32 = 34;
-const HANDLE_RADIUS: f64 = 5.0;
+const HANDLE_WIDTH: f64 = 4.0;
+/// How far from a clip handle a press still grabs it.
+const HANDLE_REACH: f64 = 10.0;
 
 /// Which handle a pointer press grabbed in clip mode.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -321,7 +323,7 @@ impl Timeline {
     /// recording one pixel spans seconds, so this only repaints once the
     /// playhead is half a pixel from where it was last painted.
     pub fn set_position(&self, position_ms: u64) {
-        if self.state.grab.get() == Some(Grab::Seek) {
+        if self.state.grab.get().is_some() {
             return;
         }
         self.state.position_ms.set(position_ms);
@@ -410,7 +412,7 @@ impl Timeline {
                 }
             }
 
-            // Clip range and handles.
+            // Clip range, with bars for handles: the playhead is the dot.
             if let Some(clip) = state.clip.get() {
                 let start = ms_to_x(clip.start_ms, duration, width);
                 let end = ms_to_x(clip.end_ms, duration, width);
@@ -419,7 +421,8 @@ impl Timeline {
                 let _ = cr.fill();
                 cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
                 for x in [start, end] {
-                    cr.arc(x, mid, HANDLE_RADIUS, 0.0, std::f64::consts::TAU);
+                    let left = (x - HANDLE_WIDTH / 2.0).clamp(0.0, (width - HANDLE_WIDTH).max(0.0));
+                    cr.rectangle(left, 1.0, HANDLE_WIDTH, height - 2.0);
                     let _ = cr.fill();
                 }
             }
@@ -451,9 +454,9 @@ impl Timeline {
                 Some(clip) => {
                     let start_x = ms_to_x(clip.start_ms, duration, width);
                     let end_x = ms_to_x(clip.end_ms, duration, width);
-                    if (x - start_x).abs() <= HANDLE_RADIUS * 2.0 {
+                    if (x - start_x).abs() <= HANDLE_REACH {
                         Grab::Start
-                    } else if (x - end_x).abs() <= HANDLE_RADIUS * 2.0 {
+                    } else if (x - end_x).abs() <= HANDLE_REACH {
                         Grab::End
                     } else {
                         Grab::Seek
@@ -475,12 +478,11 @@ impl Timeline {
         });
         let state = Rc::clone(&self.state);
         drag.connect_drag_end(move |_, _, _| {
-            let seeking = state.grab.get() == Some(Grab::Seek);
             state.grab.set(None);
             let mut gesture = state.seek_gesture.get();
             let request = gesture.release();
             state.seek_gesture.set(gesture);
-            if let (true, Some((ms, scrubbing))) = (seeking, request)
+            if let Some((ms, scrubbing)) = request
                 && let Some(on_seek) = state.on_seek.borrow().as_ref()
             {
                 on_seek(ms, scrubbing);
@@ -547,7 +549,8 @@ fn marker_x(x: f64, width: f64) -> f64 {
     x.clamp(5.0, (width - 5.0).max(5.0))
 }
 
-/// Route a pointer x according to the active grab: seek or move a handle.
+/// Route a pointer x according to the active grab. A clip handle takes the
+/// playhead along, so the video shows the frame the clip starts or ends on.
 /// `scrubbing` marks motion during a drag, which may be served from the
 /// nearest keyframe; the press and the release are exact.
 fn apply_pointer(state: &Rc<State>, widget: &gtk4::DrawingArea, x: f64, scrubbing: bool) {
@@ -555,34 +558,30 @@ fn apply_pointer(state: &Rc<State>, widget: &gtk4::DrawingArea, x: f64, scrubbin
     if duration == 0 {
         return;
     }
-    let ms = x_to_ms(x, duration, f64::from(widget.width()));
-    match state.grab.get() {
-        Some(Grab::Start) | Some(Grab::End) => {
-            if let Some(clip) = state.clip.get() {
-                let start = state.grab.get() == Some(Grab::Start);
-                state.clip.set(Some(drag_clip_handle(clip, start, ms)));
-                widget.queue_draw();
-            }
-        }
-        _ => {
-            let mut gesture = state.seek_gesture.get();
-            let request = if scrubbing {
-                gesture.motion(ms)
-            } else {
-                Some(gesture.press(ms))
-            };
-            state.seek_gesture.set(gesture);
-            let Some((ms, scrubbing)) = request else {
-                return;
-            };
-            // The pointer owns the playhead for the length of the grab.
-            if state.position_ms.replace(ms) != ms {
-                widget.queue_draw();
-            }
-            if let Some(on_seek) = state.on_seek.borrow().as_ref() {
-                on_seek(ms, scrubbing);
-            }
-        }
+    let mut ms = x_to_ms(x, duration, f64::from(widget.width()));
+    if let (Some(clip), Some(grab @ (Grab::Start | Grab::End))) =
+        (state.clip.get(), state.grab.get())
+    {
+        let start = grab == Grab::Start;
+        let clip = drag_clip_handle(clip, start, ms);
+        state.clip.set(Some(clip));
+        ms = if start { clip.start_ms } else { clip.end_ms };
+    }
+    let mut gesture = state.seek_gesture.get();
+    let request = if scrubbing {
+        gesture.motion(ms)
+    } else {
+        Some(gesture.press(ms))
+    };
+    state.seek_gesture.set(gesture);
+    let Some((ms, scrubbing)) = request else {
+        return;
+    };
+    // The pointer owns the playhead for the length of the grab.
+    state.position_ms.set(ms);
+    widget.queue_draw();
+    if let Some(on_seek) = state.on_seek.borrow().as_ref() {
+        on_seek(ms, scrubbing);
     }
 }
 
