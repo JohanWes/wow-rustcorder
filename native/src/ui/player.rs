@@ -249,7 +249,7 @@ impl Player {
         clip_actions.append(&clip_cancel);
         clip_actions.set_visible(false);
         let reveal_button = icon_button("folder-open-symbolic", "Reveal in folder");
-        let fullscreen_button = icon_button("view-fullscreen-symbolic", "Fullscreen");
+        let fullscreen_button = icon_button("view-fullscreen-symbolic", "Fullscreen (F)");
         let pov_dropdown = gtk4::DropDown::from_strings(&[]);
         pov_dropdown.set_tooltip_text(Some("Viewpoint"));
         pov_dropdown.update_property(&[gtk4::accessible::Property::Label("Viewpoint")]);
@@ -806,7 +806,7 @@ impl Inner {
         self.set_media_usable(false, is_clip);
         if !has_content {
             if replacing_media && let Some(backend) = self.backend() {
-                backend.stop();
+                backend.stop(false);
             }
             self.set_playing(false);
             self.placeholder.set_title("Recording unavailable");
@@ -824,7 +824,7 @@ impl Inner {
             return;
         };
         let previous_video_stream = backend.video_stream_token();
-        backend.stop();
+        backend.stop(replacing_media);
         let file_bytes = std::fs::metadata(&media_path).map_or(0, |meta| meta.len());
         let queue_bytes = super::player_backend::queue_bytes_for(file_bytes, duration_ms);
         if let Err(error) = backend.open_uri(&uri, queue_bytes) {
@@ -980,7 +980,7 @@ impl Inner {
     fn unload(self: &Rc<Self>) {
         self.exit_clip_mode();
         if let Some(backend) = self.backend() {
-            backend.stop();
+            backend.stop(false);
         }
         *self.active_id.borrow_mut() = None;
         self.povs.borrow_mut().clear();
@@ -1296,6 +1296,9 @@ impl Inner {
             gtk4::gdk::Key::bracketright => self.jump_marker(MarkerDirection::Next),
             gtk4::gdk::Key::m | gtk4::gdk::Key::M => {
                 self.meter.toggle();
+            }
+            gtk4::gdk::Key::f | gtk4::gdk::Key::F | gtk4::gdk::Key::F11 => {
+                self.toggle_fullscreen();
             }
             gtk4::gdk::Key::comma => {
                 // Previous frame while paused: known FPS, else assume 30. The

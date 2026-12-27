@@ -147,7 +147,16 @@ impl PlayerBackend {
         self.player.advance_frame();
     }
 
-    pub fn stop(&self) {
+    /// `keep_frame` leaves the last picture up until the next recording's
+    /// first, instead of black between the two.
+    pub fn stop(&self, keep_frame: bool) {
+        // Clapper hides its sink in a `glsinkbin`.
+        if let Some(bin) = self.player.video_sink()
+            && bin.has_property("sink")
+            && let Some(sink) = bin.property::<Option<gst::Element>>("sink")
+        {
+            sink.set_property("keep-last-frame", keep_frame);
+        }
         self.player.stop();
     }
 
