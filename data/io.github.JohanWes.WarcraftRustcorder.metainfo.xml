@@ -37,6 +37,18 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.29" date="2026-12-27">
+      <description>
+        <p>
+          The list filters while you type in the search field, the window's
+          size and divider are remembered, and F or F11 turns fullscreen on
+          and off. Clip mode shows the clip's times and the video follows its
+          handles, and the damage meter has menu and back buttons. Also fixes
+          a crash when quitting during playback on Linux and the black flash
+          between recordings.
+        </p>
+      </description>
+    </release>
     <release version="1.0.28" date="2026-12-23">
       <description>
         <p>

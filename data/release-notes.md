@@ -4,6 +4,14 @@ Commit subjects per release, written by `scripts/generate-release-notes.sh` and
 compiled into the binary: the "What's new" dialog reads the section matching the
 running version. Only `## <version>` headings and `- ` lines are parsed.
 
+## 1.0.29
+- Fix a crash on Linux when quitting while a recording plays
+- Remember the window's size and keep the library visible under wide videos
+- Filter recordings while typing and name them in the delete dialog
+- Add menu and back buttons to the damage meter and fix its light theme
+- Add F and F11 for fullscreen and stop black flashes between recordings
+- Make clip mode easier to read and the seek bar usable in narrow windows
+
 ## 1.0.28
 - Keep the maximized window off taskbars like DisplayFusion's on Windows
 

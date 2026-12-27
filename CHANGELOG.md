@@ -7,6 +7,31 @@ Notable changes to the native Linux/Wayland application. The format follows
 Release history before the native rewrite belongs to the upstream Electron
 project, [aza547/wow-recorder](https://github.com/aza547/wow-recorder).
 
+## 1.0.29 - 2026-12-27
+
+### Added
+- The list of recordings filters while you type in the search field. Every
+  word has to match.
+- The window's size, maximized state and divider position are remembered.
+- F and F11 turn fullscreen on and off.
+- The damage meter has a menu button and a back button, and a breakdown shows
+  the player's name.
+
+### Changed
+- Clip mode shows the clip's start, end and length, has clearer handles, and
+  the video follows while a handle is dragged.
+- A video takes at most 60% of the height by itself, so the list below it
+  stays usable in a wide window. The divider can still be dragged further.
+- A narrow window hides the volume slider and the speed button to keep the
+  seek bar usable.
+- The delete dialog names the recording, and the search chips for wins are
+  green instead of red.
+
+### Fixed
+- Linux: quitting while a recording was playing could crash.
+- The damage meter's menu was unreadable in the light theme.
+- The player flashed black when switching between recordings.
+
 ## 1.0.28 - 2026-12-23
 
 ### Fixed
