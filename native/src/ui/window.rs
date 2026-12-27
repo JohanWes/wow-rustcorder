@@ -14,6 +14,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
+use warcraft_rustcorder::config::WindowLayout;
 use warcraft_rustcorder::coordinator::{AppSnapshot, Command, CoordinatorHandle};
 use warcraft_rustcorder::domain::{Category, LibraryEntry, RecordingId, RecoveryAction};
 
@@ -29,7 +30,10 @@ use super::settings::Settings;
 use super::sidebar::Sidebar;
 use super::status::{recovery_label, shell_action};
 use super::tray_backend::TrayBackend;
-use super::{ActionSink, LayoutStore, ShellAction, category_label, install_actions, primary_menu};
+use super::{
+    ActionSink, LayoutStore, ShellAction, ShellOptions, category_label, install_actions,
+    primary_menu,
+};
 
 /// Starting divider position when nothing is stored and nothing is playing.
 const DEFAULT_PLAYER_SPLIT: i32 = 400;
@@ -37,6 +41,10 @@ const DEFAULT_PLAYER_SPLIT: i32 = 400;
 /// How long the window stays hidden before the app restarts to free the
 /// player's memory, so that closing and reopening it is not a restart.
 const RESTART_DELAY: Duration = Duration::from_secs(10);
+
+/// The most of the pane a fitted video takes, so a wide window keeps a usable
+/// library under it.
+const MAX_FITTED_PERCENT: i32 = 60;
 
 /// Holds the application open while its window is hidden, and since when.
 type HoldGuard = Rc<RefCell<Option<(gtk4::gio::ApplicationHoldGuard, Instant)>>>;
@@ -94,6 +102,7 @@ struct PaneLayout {
     /// `GtkPaned` rescales the divider whenever its own height changes and
     /// notifies exactly as a drag does, so only an unchanged height is a drag.
     last_height: Cell<i32>,
+    restored: Cell<bool>,
 }
 
 impl PaneLayout {
@@ -103,15 +112,15 @@ impl PaneLayout {
         self.programmatic.set(false);
     }
 
-    /// Adopt the persisted split, or leave autoscaling on for a clean start.
+    /// Apply the stored split, which needs the first real height; from there
+    /// on `GtkPaned` keeps the proportion itself.
     fn restore(&self) {
-        self.last_height.set(self.paned.height());
-        match self.store.player_split() {
-            Some(position) => {
-                self.autoscale.set(false);
-                self.set_position(position);
-            }
-            None => self.autoscale.set(true),
+        let height = self.paned.height();
+        if height <= 0 || self.restored.replace(true) {
+            return;
+        }
+        if let Some(position) = self.store.player_split(height) {
+            self.set_position(position);
         }
     }
 
@@ -131,8 +140,12 @@ impl PaneLayout {
             if this.programmatic.get() || relayout {
                 return;
             }
-            this.autoscale.set(false);
-            this.store.set_player_split(paned.position());
+            // `restore` ends up here too, with the position already stored.
+            let position = paned.position();
+            if this.store.player_split(height) != Some(position) {
+                this.autoscale.set(false);
+                this.store.set_player_split(position, height);
+            }
         });
     }
 
@@ -150,9 +163,14 @@ impl PaneLayout {
             return;
         }
         let position = (self.paned.position() + desired - height)
-            .max(0)
-            .min(self.paned.max_position());
-        if self.last_fit_width.replace(width) == width {
+            .min(self.paned.max_position())
+            .min(self.paned.height() * MAX_FITTED_PERCENT / 100)
+            .max(self.paned.min_position());
+        let resized = self.last_fit_width.replace(width) != width;
+        if position == self.paned.position() {
+            return;
+        }
+        if !resized {
             self.set_position(position);
             return;
         }
@@ -173,9 +191,8 @@ pub struct Shell {
     library: Library,
     player: Rc<Player>,
     manual_bar: ManualBar,
-    layout: Rc<LayoutStore>,
-    pane: Rc<PaneLayout>,
-    layout_adopted: Cell<bool>,
+    /// Keeps the divider's handlers, which only hold weak references, alive.
+    _pane: Rc<PaneLayout>,
     toasts: adw::ToastOverlay,
     /// Clips in the library at the last snapshot, to notice a finished clip.
     clip_count: Cell<Option<usize>>,
@@ -199,22 +216,25 @@ impl Shell {
         application: &adw::Application,
         coordinator: Rc<RefCell<CoordinatorHandle>>,
         tray: Option<Rc<TrayBackend>>,
-        data_dir: &Path,
-        config_dir: &Path,
-        close_to_tray: bool,
-        minimize_to_tray: bool,
+        options: &ShellOptions,
     ) -> Self {
+        let size = options.layout.window.unwrap_or(WindowLayout {
+            width: 1440,
+            height: 900,
+            maximized: false,
+        });
         let window = adw::ApplicationWindow::builder()
             .application(application)
             .title("Warcraft Rustcorder")
-            .default_width(1440)
-            .default_height(900)
+            .default_width(size.width)
+            .default_height(size.height)
+            .maximized(size.maximized && !cfg!(windows))
             .width_request(640)
             .height_request(480)
             .build();
         #[cfg(windows)]
         {
-            super::windows_native::setup(&window);
+            super::windows_native::setup(&window, size.maximized);
             super::windows_diag::attach(&window);
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -251,8 +271,8 @@ impl Shell {
             application,
             &coordinator,
             &toasts,
-            data_dir,
-            config_dir,
+            &options.data_dir,
+            &options.config_dir,
             &settings_cell,
             &latest_snapshot,
             &tray_available,
@@ -302,7 +322,27 @@ impl Shell {
             let player = Rc::clone(&player);
             Rc::new(move |selection| player.set_selection(selection.as_ref()))
         };
-        let layout = LayoutStore::new(Rc::clone(&sink));
+        // Without a stored divider the pane follows the video's aspect ratio.
+        let autoscale = options.layout.player_split.is_none();
+        let layout = LayoutStore::new(Rc::clone(&sink), options.layout.clone());
+        let save_size = {
+            let layout = Rc::clone(&layout);
+            move |window: &adw::ApplicationWindow| {
+                // The default size keeps following the window, except while it
+                // is maximized or fullscreen.
+                let (width, height) = window.default_size();
+                if !window.is_fullscreen() {
+                    layout.set_window(WindowLayout {
+                        width,
+                        height,
+                        maximized: window.is_maximized(),
+                    });
+                }
+            }
+        };
+        window.connect_default_width_notify(save_size.clone());
+        window.connect_default_height_notify(save_size.clone());
+        window.connect_maximized_notify(save_size);
         let library = Library::new(Rc::clone(&sink), Rc::clone(&layout), on_select);
 
         let paned = gtk4::Paned::new(gtk4::Orientation::Vertical);
@@ -341,11 +381,22 @@ impl Shell {
             paned: paned.clone(),
             store: Rc::clone(&layout),
             programmatic,
-            autoscale: Cell::new(true),
+            autoscale: Cell::new(autoscale),
             last_fit_width: Cell::new(0),
             last_height: Cell::new(0),
+            restored: Cell::new(false),
         });
         pane.watch_position();
+        {
+            // Every allocation updates the largest position before it uses the
+            // current one, so the first frame already has the stored split.
+            let weak_pane = Rc::downgrade(&pane);
+            paned.connect_max_position_notify(move |_| {
+                if let Some(pane) = weak_pane.upgrade() {
+                    pane.restore();
+                }
+            });
+        }
         {
             // Only the starting split for an empty player with nothing stored;
             // once a video is playing the viewport probe drives the position
@@ -357,7 +408,7 @@ impl Shell {
                 let Some(pane) = weak_pane.upgrade() else {
                     return;
                 };
-                if pane.store.player_split().is_none() && video_dimensions.get().is_none() {
+                if pane.autoscale.get() && video_dimensions.get().is_none() {
                     pane.set_position(DEFAULT_PLAYER_SPLIT);
                 }
             });
@@ -460,15 +511,13 @@ impl Shell {
             library,
             player,
             manual_bar,
-            layout,
-            pane,
-            layout_adopted: Cell::new(false),
+            _pane: pane,
             toasts,
             clip_count: Cell::new(None),
             settings: settings_cell,
             latest_snapshot,
-            close_to_tray: Rc::new(Cell::new(close_to_tray)),
-            minimize_to_tray: Rc::new(Cell::new(minimize_to_tray)),
+            close_to_tray: Rc::new(Cell::new(options.close_to_tray)),
+            minimize_to_tray: Rc::new(Cell::new(options.minimize_to_tray)),
             start_with_system: Cell::new(None),
             tray_available,
             hold_guard: Rc::new(RefCell::new(None)),
@@ -559,12 +608,6 @@ impl Shell {
     }
 
     pub fn apply_snapshot(&self, snapshot: &Arc<AppSnapshot>) {
-        // The stored layout arrives with the first snapshot, before the library
-        // builds the columns that read it.
-        if !self.layout_adopted.replace(true) {
-            self.layout.adopt(&snapshot.config.interface.layout);
-            self.pane.restore();
-        }
         self.close_to_tray
             .set(snapshot.config.interface.close_to_tray);
         self.minimize_to_tray

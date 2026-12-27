@@ -50,7 +50,7 @@ use gtk4::glib::ffi;
 use gtk4::prelude::*;
 use libadwaita as adw;
 
-use warcraft_rustcorder::config::LayoutSettings;
+use warcraft_rustcorder::config::{LayoutSettings, WindowLayout};
 use warcraft_rustcorder::coordinator::{Command, CoordinatorHandle, Handoff};
 use warcraft_rustcorder::domain::{Category, Theme};
 
@@ -61,6 +61,7 @@ use tray_backend::{TrayBackend, TrayEvent};
 pub type ResumeState = (PlaybackState, Handoff);
 
 /// Everything `run` needs that is not the coordinator or the tray.
+#[derive(Clone)]
 pub struct ShellOptions {
     /// Recorder diagnostics directory (`gsr.log`, `app.log`, token).
     pub data_dir: PathBuf,
@@ -75,6 +76,7 @@ pub struct ShellOptions {
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
     pub theme: Theme,
+    pub layout: LayoutSettings,
 }
 
 /// Applies the theme setting; `System` follows the desktop's preference.
@@ -176,8 +178,8 @@ pub enum ShellAction {
 /// A resize drag notifies per pixel; coalesce so one drag costs one write.
 const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(750);
 
-/// The divider and column widths the user dragged, adopted from the first
-/// snapshot and written back through the coordinator on a debounce.
+/// The window size, divider and column widths, as read at startup and written
+/// back through the coordinator on a debounce.
 pub struct LayoutStore {
     sink: ActionSink,
     layout: RefCell<LayoutSettings>,
@@ -185,32 +187,48 @@ pub struct LayoutStore {
 }
 
 impl LayoutStore {
-    pub fn new(sink: ActionSink) -> Rc<Self> {
+    pub fn new(sink: ActionSink, layout: LayoutSettings) -> Rc<Self> {
         Rc::new(Self {
             sink,
-            layout: RefCell::new(LayoutSettings::default()),
+            layout: RefCell::new(layout),
             save_queued: Cell::new(false),
         })
     }
 
-    pub fn adopt(&self, layout: &LayoutSettings) {
-        self.layout.borrow_mut().clone_from(layout);
+    pub fn set_window(self: &Rc<Self>, window: WindowLayout) {
+        if self.layout.borrow_mut().window.replace(window) != Some(window) {
+            self.queue_save();
+        }
     }
 
-    /// `None` means the user has never dragged the divider.
-    pub fn player_split(&self) -> Option<i32> {
-        self.layout.borrow().player_split
+    /// The divider's position in an area of this height; `None` means the
+    /// user has never dragged it.
+    pub fn player_split(self: &Rc<Self>, height: i32) -> Option<i32> {
+        let (position, stored) = {
+            let layout = self.layout.borrow();
+            (layout.player_split?, layout.player_split_height)
+        };
+        match stored {
+            Some(stored) if stored > 0 => {
+                Some((i64::from(position) * i64::from(height) / i64::from(stored)) as i32)
+            }
+            _ => {
+                self.set_player_split(position, height);
+                Some(position)
+            }
+        }
     }
 
     pub fn column_width(&self, title: &str) -> Option<i32> {
         self.layout.borrow().column_widths.get(title).copied()
     }
 
-    pub fn set_player_split(self: &Rc<Self>, position: i32) {
-        if self.layout.borrow().player_split == Some(position) {
-            return;
+    pub fn set_player_split(self: &Rc<Self>, position: i32, height: i32) {
+        {
+            let mut layout = self.layout.borrow_mut();
+            layout.player_split = Some(position);
+            layout.player_split_height = Some(height);
         }
-        self.layout.borrow_mut().player_split = Some(position);
         self.queue_save();
     }
 
@@ -443,28 +461,20 @@ pub fn run(
         let shell_cell = Rc::clone(&shell);
         let activate_coordinator = Rc::clone(&coordinator);
         let activate_tray = tray.clone();
-        let data_dir = options.data_dir.clone();
-        let config_dir = options.config_dir.clone();
-        let start_minimized = options.start_minimized;
+        let options = options.clone();
         let resume = RefCell::new(options.resume.clone());
-        let close_to_tray = options.close_to_tray;
-        let minimize_to_tray = options.minimize_to_tray;
-        let theme = options.theme;
         application.connect_activate(move |application| {
             // Start-minimized is a first-activation flag only: a later
             // activation (second launcher invocation, tray "Open") must
             // reveal a window that is already running hidden.
             let first_activation = shell_cell.borrow().is_none();
             if first_activation {
-                apply_theme(theme);
+                apply_theme(options.theme);
                 let built = window::Shell::build(
                     application,
                     Rc::clone(&activate_coordinator),
                     activate_tray.clone(),
-                    &data_dir,
-                    &config_dir,
-                    close_to_tray,
-                    minimize_to_tray,
+                    &options,
                 );
                 *shell_cell.borrow_mut() = Some(built);
             }
@@ -479,7 +489,10 @@ pub fn run(
                 .as_ref()
                 .is_some_and(|tray| tray.is_available());
             let resume = resume.take();
-            if first_activation && watcher_available && (start_minimized || resume.is_some()) {
+            if first_activation
+                && watcher_available
+                && (options.start_minimized || resume.is_some())
+            {
                 built.hide_to_tray();
                 if let Some(state) = resume {
                     built.resume(state);

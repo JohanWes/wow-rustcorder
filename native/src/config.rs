@@ -275,15 +275,27 @@ impl Default for ManualSettings {
     }
 }
 
-/// Sizes the user dragged: the player/library divider and the table columns.
-/// Empty on a clean install, which is the only state in which the player pane
-/// may autoscale itself to the video's aspect ratio.
+/// Sizes the user dragged: the window, the player/library divider and the
+/// table columns. Without a stored divider the player pane autoscales itself
+/// to the video's aspect ratio.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutSettings {
+    pub window: Option<WindowLayout>,
     pub player_split: Option<i32>,
+    /// Height of the area `player_split` divides, to keep the proportion in a
+    /// window of another size. Absent in configs written before 1.0.29.
+    pub player_split_height: Option<i32>,
     /// Column title to width. Titles are shared across category families, so a
     /// width dragged in Mythic+ also applies to the raid column of that name.
     pub column_widths: BTreeMap<String, i32>,
+}
+
+/// The window's size, or the size it returns to when no longer maximized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowLayout {
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

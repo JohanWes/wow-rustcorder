@@ -110,7 +110,9 @@ thread_local! {
     static DRAG: Drag = Drag::default();
 }
 
-pub fn setup(window: &adw::ApplicationWindow) {
+/// `maximized` maximizes the window once placed. Shown maximized right away, it
+/// would keep the screen's size when no longer maximized.
+pub fn setup(window: &adw::ApplicationWindow, maximized: bool) {
     raise_font_size();
     let provider = gtk4::CssProvider::new();
     provider.load_from_data(CSS);
@@ -162,7 +164,12 @@ pub fn setup(window: &adw::ApplicationWindow) {
         gtk4::glib::idle_add_local_once(move || {
             let hwnd = DRAG.with(|drag| drag.hwnd.get());
             match frame {
-                _ if first => place_on_screen(hwnd),
+                _ if first => {
+                    place_on_screen(hwnd);
+                    if maximized {
+                        with_window(|window| window.maximize());
+                    }
+                }
                 // SAFETY: moving our own window.
                 Some(frame) if unsafe { IsZoomed(hwnd) } == 0 => unsafe {
                     SetWindowPos(

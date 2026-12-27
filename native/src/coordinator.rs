@@ -1712,6 +1712,11 @@ impl Coordinator {
             .capture
             .capture_target_token
             .clone_from(&self.config.capture.capture_target_token);
+        // Nor the layout: the window can be resized behind the dialog.
+        draft
+            .interface
+            .layout
+            .clone_from(&self.config.interface.layout);
         let problems = draft.validate();
         if !problems.is_empty() {
             self.setup_problems = problems;

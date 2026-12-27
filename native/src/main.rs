@@ -174,6 +174,7 @@ fn shell_options(
         close_to_tray: config.interface.close_to_tray,
         minimize_to_tray: config.interface.minimize_to_tray,
         theme: config.interface.theme,
+        layout: config.interface.layout,
     }
 }
 
